@@ -1073,12 +1073,14 @@ pub fn load_phrase_window(
     }))
 }
 
-// 全局搜索短语：跨全部数据按关键词模糊匹配，分页返回 { rows, total }
+// 搜索短语：在当前选择类型（char）内按关键词模糊匹配，分页返回 { rows, total }
+// char 的筛选规则与 load_phrases_page 完全一致（* 全部 / # 中文首字符 / 单个字母 A~Z）。
 // （前端搜索框输入时调用，避免一次性加载全部；滚动到底继续翻页）
 #[tauri::command(rename_all = "snake_case")]
 pub fn search_phrases(
     app: tauri::AppHandle,
     keyword: String,
+    char: String,
     offset: i64,
     limit: i64,
 ) -> Result<serde_json::Value, String> {
@@ -1106,39 +1108,56 @@ pub fn search_phrases(
     // 被屏蔽(state=1)的 base 直接跳过，不再做 NOT EXISTS 相关子查询。
     let union_sql = VISIBLE_UNION_SQL;
 
+    // 类型过滤规则与 load_phrases_page 完全一致：* 不过滤、# 中文首字符、
+    // 单个字母按 keyword 首字符（不区分大小写）。占位符编号：
+    //   字母分支：?1=字母、?2=LIKE、?3=LIMIT、?4=OFFSET
+    //   # / * 分支：?1=LIKE、?2=LIMIT、?3=OFFSET（# 的中文条件无参数）
+    let char_filter = char.trim();
+    let is_letter = !(char_filter.is_empty() || char_filter == "*" || char_filter == "#");
+    let where_sql = if is_letter {
+        "WHERE sub.keyword LIKE ?2 AND lower(substr(sub.keyword,1,1)) = lower(?1)"
+    } else if char_filter == "#" {
+        "WHERE sub.keyword LIKE ?1 AND substr(sub.keyword,1,1) >= '一' AND substr(sub.keyword,1,1) <= '鿿'"
+    } else {
+        "WHERE sub.keyword LIKE ?1"
+    };
+    let limit_idx = if is_letter { 3 } else { 2 };
+    let offset_idx = if is_letter { 4 } else { 3 };
+
     let select_sql = format!(
-        "SELECT * FROM ({}) sub WHERE sub.keyword LIKE ?1 ORDER BY sub.keyword ASC LIMIT ?2 OFFSET ?3",
-        union_sql
+        "SELECT * FROM ({}) sub {} ORDER BY sub.keyword ASC LIMIT ?{} OFFSET ?{}",
+        union_sql, where_sql, limit_idx, offset_idx
     );
     let mut stmt = conn.prepare(&select_sql).map_err(|e| e.to_string())?;
 
-    let rows = stmt
-        .query_map(params![pattern, limit, offset], |row| {
-            Ok(serde_json::json!({
-                "id": row.get::<_,i64>(0)?,
-                "type": row.get::<_,String>(1)?,
-                "first_char": row.get::<_,String>(2)?,
-                "keyword": row.get::<_,String>(3)?,
-                "list": row.get::<_,String>(4)?
-            }))
-        })
-        .map_err(|e| e.to_string())?;
+    let map_row = |row: &rusqlite::Row| -> rusqlite::Result<serde_json::Value> {
+        Ok(serde_json::json!({
+            "id": row.get::<_,i64>(0)?,
+            "type": row.get::<_,String>(1)?,
+            "first_char": row.get::<_,String>(2)?,
+            "keyword": row.get::<_,String>(3)?,
+            "list": row.get::<_,String>(4)?
+        }))
+    };
+    let rows = if is_letter {
+        stmt.query_map(params![char_filter, pattern, limit, offset], map_row)
+    } else {
+        stmt.query_map(params![pattern, limit, offset], map_row)
+    }
+    .map_err(|e| e.to_string())?;
 
     let mut rows_vec = Vec::new();
     for r in rows {
         rows_vec.push(r.map_err(|e| e.to_string())?);
     }
 
-    let total: i64 = conn
-        .query_row(
-            &format!(
-                "SELECT COUNT(*) FROM ({}) sub WHERE sub.keyword LIKE ?1",
-                union_sql
-            ),
-            params![pattern],
-            |row| row.get(0),
-        )
-        .map_err(|e| e.to_string())?;
+    let count_sql = format!("SELECT COUNT(*) FROM ({}) sub {}", union_sql, where_sql);
+    let total: i64 = if is_letter {
+        conn.query_row(&count_sql, params![char_filter, pattern], |row| row.get(0))
+    } else {
+        conn.query_row(&count_sql, params![pattern], |row| row.get(0))
+    }
+    .map_err(|e| e.to_string())?;
 
     Ok(serde_json::json!({ "rows": rows_vec, "total": total }))
 }

@@ -184,13 +184,13 @@ export function usePhrasePage() {
   })
 
   // 按当前模式取一页数据：
-  //  - 搜索模式 → 后端全局 search_phrases（不受类型限制）
+  //  - 搜索模式 → 后端 search_phrases，同样带上当前 char，只在该类型内匹配
   //  - 浏览模式 → load_phrases_page 带上当前 char，由后端按类型过滤分页
   // 两者都只取 PAGE_SIZE 条，滚到底再取下一页
   async function fetchPage(offset, limit = PAGE_SIZE) {
     const kw = currentSearchKeyword()
     if (kw) {
-      return await invoke('search_phrases', { keyword: kw, offset, limit })
+      return await invoke('search_phrases', { keyword: kw, char: activeChar.value, offset, limit })
     }
     return await invoke('load_phrases_page', { char: activeChar.value, offset, limit })
   }
@@ -213,8 +213,8 @@ export function usePhrasePage() {
   let loadSeq = 0
   async function loadDataFromDb(force = false, preserveScroll = false, focusKeyword = '') {
     const kw = currentSearchKeyword()
-    const key = kw ? `s:${kw}` : `b:${activeChar.value}`
-    // 去重：相同查询条件不重复加载（避免切换类型清空搜索框后又触发一次多余加载）
+    const key = kw ? `s:${activeChar.value}:${kw}` : `b:${activeChar.value}`
+    // 去重：相同查询条件（含类型）不重复加载（避免切换类型清空搜索框后又触发一次多余加载）
     if (!force && key === lastLoadKey) return
     lastLoadKey = key
     const seq = ++loadSeq

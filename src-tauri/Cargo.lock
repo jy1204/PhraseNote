@@ -7,6 +7,7 @@ name = "PhraseNote"
 version = "0.3.2"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "chrono",
  "futures-util",
  "hostname",
@@ -14,6 +15,7 @@ dependencies = [
  "local-ip-address",
  "mdns-sd",
  "ndk-context",
+ "percent-encoding",
  "reqwest 0.12.28",
  "rusqlite",
  "serde",
@@ -25,6 +27,7 @@ dependencies = [
  "tauri-plugin-opener",
  "tauri-plugin-os",
  "tokio",
+ "tokio-util",
  "uuid",
  "zip",
 ]
@@ -1876,6 +1879,12 @@ dependencies = [
  "http-body",
  "pin-project-lite",
 ]
+
+[[package]]
+name = "http-range"
+version = "0.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2149c4b4b83390c71fab669730347d578ec6bdf759f2160c581ad8b8819733b4"
 
 [[package]]
 name = "httparse"
@@ -4316,6 +4325,7 @@ dependencies = [
  "gtk",
  "heck 0.5.0",
  "http",
+ "http-range",
  "jni",
  "libc",
  "log",

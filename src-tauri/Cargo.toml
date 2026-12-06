@@ -19,7 +19,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 # ===== 保留（不动）=====
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["protocol-asset"] }
 tauri-plugin-opener = "2"
 tauri-plugin-os = "2"
 serde = { version = "1", features = ["derive"] }
@@ -47,6 +47,7 @@ reqwest = { version = "0.12", default-features = false, features = [
 
 # 异步工具（StreamExt 等）
 futures-util = "0.3"
+tokio-util = { version = "0.7", features = ["io"] }
 
 # 生成文件/设备唯一 ID
 uuid = { version = "1", features = ["v4"] }
@@ -64,6 +65,13 @@ tauri-plugin-dialog = "2"
 # ========== 这里新增 zip 库 ==========
 zip = "2"
 tauri-plugin-fs = "2"
+
+# 笔记媒体 asset URL 的 percent 编解码（与 Tauri convertFileSrc 的 encodeURIComponent 对齐）
+percent-encoding = "2"
+
+# 笔记媒体上传统一用 base64 传字节：Android 不支持 IPC raw body（Tauri 官方限制），
+# 两端统一走 base64 JSON 参数。lock 中已有 0.22.1，不引入新版本。
+base64 = "0.22"
 
 # ============ Android 专属依赖 ============
 [target.'cfg(target_os = "android")'.dependencies]

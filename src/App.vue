@@ -102,7 +102,7 @@
         </dl>
         <p>请确保目标连接的是同一个Wi‑Fi网络</p>
         <div class="transmission-actions">
-          <el-button type="primary" @click="doSend">发送到选中设备</el-button>
+          <el-button type="primary" :disabled="sendWaiting" @click="doSend">{{ sendWaiting ? '正在等待设备接收…' : '发送到选中设备' }}</el-button>
         </div>
       </div>
     </div>
@@ -120,9 +120,9 @@
               :class="{ selected: selectedDevices.includes(grp.device) }"
               @click="toggleDeviceSelect(grp.device)">
             <span class="rf-device">来自：{{ grp.device }}</span>
-            <span class="rf-count">{{ grp.files.length }} 个文件 · 点击选择</span>
+            <span class="rf-count">{{ grp.status === 'receiving' ? '接收中…' : grp.status === 'pending' ? '待接收 · 点击选择' : grp.files.length + ' 个文件 · 点击选择' }}</span>
           </dd>
-          <dd v-if="receivedFiles.length === 0" class="empty-dev">暂无收到的文件</dd>
+          <dd v-if="deviceGroups.length === 0" class="empty-dev">暂无收到的文件</dd>
         </dl>
         <p>请确保目标连接的是同一个Wi‑Fi网络</p>
         <div class="transmission-actions receive-actions">
@@ -133,11 +133,13 @@
     </transition>
 
     <!-- 全局全屏Loading遮罩：导出、导入、发送、导入接收文件时显示 -->
-    <div v-if="loading_show" class="loading-mask">
+    <div v-if="loading_show || sendLoading" class="loading-mask">
       <div class="loading-spinner"></div>
       <p>{{ loading_text }}</p>
       <!-- 导入任务才显示取消按钮 -->
       <el-button v-if="importing && !dupResolving" type="danger" @click="cancelImport" style="margin-top:16px">取消</el-button>
+      <!-- 等待接收文件阶段：给「正在接收文件...」遮罩一个主动退出入口，避免对方强杀/断网时只能干等 -->
+      <el-button v-if="receiveWaiting" type="danger" @click="cancelReceiveWait" style="margin-top:16px">取消等待</el-button>
     </div>
 
     <!-- 启动期全局初始化遮罩：App 首帧即显示，ensure_init 完成后由 init_show 关闭。
@@ -1323,6 +1325,8 @@ async function checkForUpdate(force = false) {
 const send_file_show = ref(false)
 const receive_file_show = ref(false)
 const loading_show = ref(false)
+// 发送遮罩独立状态：发送流程结束时只关自己，不误关同时存在的「正在接收文件...」遮罩
+const sendLoading = ref(false)
 const loading_text = ref('')
 const deviceList = ref<Array<{ id: string; name: string; ip: string; port: number }>>([])
 const selectedDeviceIds = ref<string[]>([])
@@ -1349,6 +1353,7 @@ async function openSendPanel() {
 // 关闭发送面板
 async function closeSendPanel() {
   send_file_show.value = false
+  sendWaiting.value = false
   await updateBroadcastState()
   try {
     await invoke('stop_scan')
@@ -1364,6 +1369,12 @@ function toggleDevice(id: string) {
   if (i >= 0) selectedDeviceIds.value.splice(i, 1)
   else selectedDeviceIds.value.push(id)
 }
+// 发送阶段：'idle' → 'waiting'（等对方点导入）→ 收到 send_transfer_started 才显示发送遮罩
+const sendWaiting = ref(false)
+// 当前发送轮次标识：后端 send_waiting / send_transfer_started 事件会带回它，
+// 只有匹配当前轮次的事件才生效，避免上一轮（取消/失败）的迟到事件误挂发送遮罩。
+let activeSendSessionId = ''
+
 // 实现发送
 async function doSend() {
   if (dupResolving.value) return           // 冲突批处理期间不触发发送，避免 loading 文案互相覆盖
@@ -1371,12 +1382,29 @@ async function doSend() {
     ElMessage({ message: '请至少选择一台设备', type: 'warning', offset: 50, duration: 3000 })
     return
   }
-  loading_show.value = true
-  loading_text.value = '正在发送文件...'
+  // 每轮发送生成唯一 sessionId：后端所有发送事件都带回它，
+  // 前端只认当前轮次，防止上一轮迟到的 send_transfer_started 误挂遮罩。
+  const sendSessionId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+  activeSendSessionId = sendSessionId
+  sendWaiting.value = true                 // 按钮变「正在等待设备接收」，此时不显示发送遮罩
   try {
-    await invoke('send_files_to_devices', { deviceIds: selectedDeviceIds.value })
-    ElMessage({ message: '发送完成', type: 'success', offset: 50, duration: 3000 })
-    await closeSendPanel()
+    // 后端返回结构化统计：succeeded=真正传完的台数，failed=失败原因列表（未选中跳过不计入）
+    const res: any = await invoke('send_files_to_devices', { deviceIds: selectedDeviceIds.value, sessionId: sendSessionId })
+    const succeeded = Number(res?.succeeded) || 0
+    const failed: string[] = Array.isArray(res?.failed) ? res.failed : []
+    if (failed.length === 0 && succeeded > 0) {
+      ElMessage({ message: '发送完成', type: 'success', offset: 50, duration: 3000 })
+      await closeSendPanel()
+    } else if (failed.length > 0 && succeeded > 0) {
+      // 部分成功：明确区分成功/失败，不再整体报「发送失败」
+      ElMessage({ message: `发送完成：${succeeded} 台成功，${failed.length} 台失败（${failed.join('；')}）`, type: 'warning', offset: 50, duration: 5000 })
+      await closeSendPanel()
+    } else if (failed.length > 0) {
+      ElMessage({ message: `发送失败：${failed.join('；')}`, type: 'error', offset: 50, duration: 5000 })
+    } else {
+      ElMessage({ message: '没有设备接收文件', type: 'info', offset: 50, duration: 3000 })
+      await closeSendPanel()
+    }
   } catch (err) {
     if (String(err).includes('取消')) {
       ElMessage({ message: '已取消发送', type: 'info', offset: 50, duration: 2000 })
@@ -1384,13 +1412,25 @@ async function doSend() {
       ElMessage({ message: `发送失败：${err}`, type: 'error', offset: 50, duration: 3000 })
     }
   } finally {
-    loading_show.value = false
+    sendWaiting.value = false
+    sendLoading.value = false   // 只关发送自己的遮罩，不碰 loading_show（可能是接收等待遮罩）
+    activeSendSessionId = ''    // 本轮结束：之后到达的同名事件一律视为迟到，守卫直接丢弃
   }
 }
 
 // ======================【九、局域网互传：接收文件面板】======================
-// 接收文件列表
+// 接收文件列表（已落盘的）
 const receivedFiles = ref<Array<any>>([])
+// 待接收请求列表（对方发来请求、还没点导入裁决的设备）
+const pendingTransfers = ref<Array<any>>([])
+// 已完成 / 已中止的传输请求（按 requestId 标记，区分同一设备的多轮传输，
+// 用于解除「正在接收文件...」等待轮询；不能用设备名，否则二次传输会被上轮标记误判）
+const completedRequests = new Set<string>()
+const abortedRequests = new Set<string>()
+// 有半截文件、不能导入的设备（按设备名）。发送端取消 / 关面板 / 传输失败时置位，
+// 只有该设备新一轮 manifest 到达（数据被完整覆盖）才清除。
+// 注意：绝不能在点「导入」裁决时清除，否则上轮半截文件会被当成完整数据导入。
+const abortedDevices = new Set<string>()
 // 当前在接收面板中选中的发送设备（点击设备=选中，按「导入」按钮后统一导入）
 const selectedDevices = ref<string[]>([])
 // 已弹过「收到文件」提醒的设备集合：同一设备在一次接收会话中只弹一次，避免每个文件都弹
@@ -1399,6 +1439,20 @@ const notifiedDevices = new Set<string>()
 const currentImportIds = ref<string[]>([])
 // 接收定时器变量
 let receiveTimer: number | null = null
+// 导入前等待接收阶段：防重入（重复点「导入」）+ 控制遮罩「取消等待」按钮显隐
+const receivePreparing = ref(false)
+const receiveWaiting = ref(false)
+// 用户主动点「取消等待」的信号：置位后等待循环立即按中止结束
+let receiveWaitAbort = false
+// 每个设备当前最新一轮的 requestId（transfer_complete 用它判断是不是最新一轮，
+// 避免上一轮延迟到达的完成事件误清掉本轮的半截文件标记）
+const latestRequestByDevice = new Map<string, string>()
+// 用户主动点「取消等待」的请求：即使晚到的 manifest 触发 transfer_complete，
+// 也不认作完成、不清半截文件标记，保证「未导入」的提示与实际行为一致。
+const userCanceledRequests = new Set<string>()
+// 当前等待接收涉及的设备/requestId，供「取消等待」精确撤回后端 pending
+let currentWaitingDevices: string[] = []
+let currentWaitingRequests: string[] = []
 
 async function updateReceiving() {
   await invoke('set_receiving', { enabled: receive_file_show.value })
@@ -1408,6 +1462,13 @@ async function openReceivePanel() {
   receive_file_show.value = true
   // 新接收会话开始：清空提醒去重集合，下次该设备发来仍会提醒一次
   notifiedDevices.clear()
+  completedRequests.clear()
+  abortedRequests.clear()
+  abortedDevices.clear()
+  latestRequestByDevice.clear()
+  userCanceledRequests.clear()
+  currentWaitingDevices = []
+  currentWaitingRequests = []
   await updateBroadcastState()
   await updateReceiving()
   await refreshReceived()
@@ -1416,8 +1477,12 @@ async function openReceivePanel() {
 
 async function refreshReceived() {
   try {
-    const files = await invoke('get_received_files')
+    const [files, pending] = await Promise.all([
+      invoke('get_received_files'),
+      invoke('get_pending_transfers')
+    ])
     receivedFiles.value = files as any
+    pendingTransfers.value = pending as any
   } catch {}
 }
 
@@ -1439,14 +1504,31 @@ async function closeReceivePanel() {
   }
 }
 
-// 按发送设备分组：[{ device, files: [...] }]
+// 按发送设备分组：合并「待接收请求」与「已落盘文件」。
+// 同一设备若两边都有，合并为一条；status: pending=待接收 / receiving=接收中 / done=可导入。
 const deviceGroups = computed(() => {
-  const map = new Map<string, any[]>()
-  for (const f of receivedFiles.value) {
-    if (!map.has(f.from_device)) map.set(f.from_device, [])
-    map.get(f.from_device)!.push(f)
+  const map = new Map<string, {
+    device: string
+    files: any[]
+    status: string
+    pendingFiles: string[]
+  }>()
+  const ensure = (device: string) => {
+    if (!map.has(device)) {
+      map.set(device, { device, files: [], status: 'done', pendingFiles: [] })
+    }
+    return map.get(device)!
   }
-  return Array.from(map.entries()).map(([device, files]) => ({ device, files }))
+  for (const f of receivedFiles.value) {
+    ensure(f.device).files.push(f)
+  }
+  for (const p of pendingTransfers.value) {
+    const g = ensure(p.device)
+    g.pendingFiles = (p.files || []).map((f: any) => f.name)
+    // accepted=true 表示已裁决接受、正在传文件；否则待接收
+    g.status = p.accepted ? 'receiving' : 'pending'
+  }
+  return Array.from(map.values())
 })
 
 // 点击设备行：仅切换选中态（高亮），不直接导入
@@ -1474,21 +1556,142 @@ async function hideReceivePanel() {
   await updateReceiving()
 }
 
-// 按下「导入」：先关面板（保留磁盘文件），再开始导入选中的设备文件。
-// 面板关闭不等待所有文件接收完成，导入在后台（loading 遮罩）进行。
+// 按下「导入」= 一次性裁决：
+//   选中的设备 → 接受，通知对方开始传文件；
+//   未选中的设备 → 一律拒绝（后端回拒绝，发送端那路直接跳过）。
+// 然后等待选中设备的文件全部落盘（manifest 完成事件），再关面板走原有导入流程。
 async function onImportButtonClick() {
-  if (selectedDevices.value.length === 0) return
-  const ids: string[] = []
-  for (const grp of deviceGroups.value) {
-    if (selectedDevices.value.includes(grp.device)) {
+  // 防重入：等待接收期间重复点「导入」（或已在处理）直接忽略，
+  // 避免两轮裁决 + 两份等待循环 + 重复导入同一批文件。
+  if (receivePreparing.value || selectedDevices.value.length === 0) return
+  receivePreparing.value = true
+  const chosen = [...selectedDevices.value]
+  let waited = false
+
+  try {
+    // 1. 批量裁决：只把选中的设备交给后端接受，其余 pending 一律拒绝。
+    //    后端直接返回本轮被接受的 {device, requestId}，不依赖 get_pending_transfers
+    //    的刷新时序：刷新一旦失败，旧快照里 accepted 全是 false，会误判为无需等待，
+    //    把刚开始传的半截文件当完整数据导入。refreshReceived 现在只用于更新列表展示。
+    //    注意：这里绝不清除 abortedDevices —— 上轮被取消的设备留有半截文件，
+    //    清了标记会让步骤3 把半截文件当完整数据导入。 marks 由 requestId 区分多轮。
+    let accepted: any[] = []
+    try {
+      accepted = (await invoke('respond_transfer_requests', { acceptedDevices: chosen })) as any[] || []
+    } catch (err) {
+      // 裁决失败：后端没有真正接受任何设备，继续往下走会把上一轮遗留的旧文件
+      // 或半截文件当本轮结果导入。直接中断本轮，让用户重试。
+      ElMessage({ message: `裁决传输请求失败，请重试：${err}`, type: 'error', offset: 50, duration: 4000 })
+      return
+    }
+    // 刷新只用于更新列表展示，失败不影响等待判断（等待集合来自上面的 accepted）
+    try {
+      await refreshReceived()
+    } catch (err) {
+      console.warn('刷新待接收列表失败', err)
+    }
+
+    // 2. 等待刚接受、还没传完的那几台。按后端返回的 requestId 判断，
+    //    这样同一设备第二轮不会被上一轮的完成/中止标记误判。
+    //    发送端取消 / 关面板 / 传输失败（abortedRequests）也算结束。
+    const needWait = accepted
+      .filter((p: any) => !!p && !completedRequests.has(p.requestId) && !abortedRequests.has(p.requestId))
+    if (needWait.length > 0) {
+      waited = true
+      currentWaitingDevices = needWait.map(p => p.device)
+      currentWaitingRequests = needWait.map(p => p.requestId)
+      receiveWaiting.value = true       // 遮罩显示「取消等待」按钮
+      receiveWaitAbort = false
+      loading_show.value = true
+      loading_text.value = '正在接收文件...'
+      // 兜底超时 30 分钟：仅针对对方进程被强杀 / 断网、取消通知发不出来的
+      // 极端情况（物理限制下通知可能丢失），防止全屏遮罩永久卡死。
+      // 不是业务超时，正常传输远快于此，不受影响。超时按中止处理。
+      await new Promise<void>((resolve) => {
+        const deadline = Date.now() + 30 * 60 * 1000
+        const timer = window.setInterval(() => {
+          const allDone = needWait.every(p =>
+            completedRequests.has(p.requestId) || abortedRequests.has(p.requestId))
+          if (receiveWaitAbort || allDone || Date.now() > deadline) {
+            clearInterval(timer)
+            if (!allDone) {
+              for (const p of needWait) {
+                abortedRequests.add(p.requestId)
+                abortedDevices.add(p.device)
+              }
+              ElMessage({ message: receiveWaitAbort
+                ? '已取消等待，已接收的文件未导入'
+                : '部分设备接收超时，已接收的文件未导入', type: 'warning', offset: 50, duration: 3000 })
+            }
+            resolve()
+          }
+        }, 200)
+      })
+      // 传文件阶段结束：立刻复位等待态，遮罩上的「取消等待」按钮随即消失。
+      // 接下来的入库阶段由 doImport 接管：文案变「正在导入数据...」，只显示「取消」按钮。
+      receiveWaiting.value = false
+    }
+
+    // 3. 收集选中设备已落盘的文件 id（等待结束后再收集，避免漏掉后到的文件）。
+    //    被中止的设备（对方取消 / 关面板 / 传输失败）只落盘了半截文件、没有 manifest，
+    //    不能当完整数据导入：单独收集其 id，稍后从接收缓存清掉，避免下次又被误导入。
+    await refreshReceived()
+    const ids: string[] = []
+    const abortedIds: string[] = []
+    const abortedNames: string[] = []
+    for (const grp of deviceGroups.value) {
+      if (!chosen.includes(grp.device)) continue
+      if (abortedDevices.has(grp.device)) {
+        for (const f of grp.files) abortedIds.push(f.id)
+        if (grp.files.length > 0) abortedNames.push(grp.device)
+        continue
+      }
       for (const f of grp.files) ids.push(f.id)
     }
+    if (abortedNames.length > 0) {
+      ElMessage({ message: `${abortedNames.join('、')} 传输未完成，已接收的文件未导入`, type: 'warning', offset: 50, duration: 3000 })
+    }
+
+    // 4. 清理已完成的接收条目 + 被中止设备的半截文件，再关面板、导入
+    try {
+      await invoke('clear_accepted_transfers', { devices: chosen })
+    } catch {}
+    if (abortedIds.length > 0) {
+      try {
+        await invoke('clear_received_files_by_ids', { fileIds: abortedIds })
+      } catch (e) {
+        console.warn('清理未完成的接收文件失败', e)
+      }
+    }
+    await hideReceivePanel()
+    selectedDevices.value = []
+    if (ids.length > 0) await doImport(ids)
+  } finally {
+    // 无可导入文件时 doImport 不会被调用，这里兜底关掉「正在接收文件...」遮罩；
+    // 无论成功/失败/异常都复位防重入与取消等待标记，避免按钮永久禁用。
+    if (waited) loading_show.value = false
+    receiveWaiting.value = false
+    receivePreparing.value = false
+    receiveWaitAbort = false
+    currentWaitingDevices = []
+    currentWaitingRequests = []
   }
-  if (ids.length === 0) return
-  // 先关面板（不删磁盘文件），再开始导入
-  await hideReceivePanel()
-  selectedDevices.value = []
-  await doImport(ids)
+}
+
+// 等待接收阶段点「取消等待」：置信号让 200ms 轮询按中止结束，
+// 同时撤回后端已接受的 pending，后续文件/清单会因归属校验失败被拒收、不再落盘。
+async function cancelReceiveWait() {
+  receiveWaitAbort = true
+  // 标记本轮请求：即使撤回前 manifest 恰好到达并 emit transfer_complete，
+  // 也不认作完成、不清除半截文件标记，避免提示「未导入」却把数据导进去。
+  for (const rid of currentWaitingRequests) userCanceledRequests.add(rid)
+  if (currentWaitingDevices.length > 0) {
+    try {
+      await invoke('clear_accepted_transfers', { devices: currentWaitingDevices })
+    } catch (e) {
+      console.warn('撤回接收请求失败', e)
+    }
+  }
 }
 
 async function doImport(fileIds?: string[]) {
@@ -1765,6 +1968,13 @@ onMounted(async () => {
     noteDataVersion.value++
   }
 
+  // 启动兜底清理：补掉强杀/崩溃时没走到「退出编辑器清理」的孤儿媒体。
+  // 后端只扫没有 .media_clean 标记的脏笔记，正常情况几乎零开销；
+  // 遮罩已收、fire-and-forget，不阻塞界面，失败静默。
+  void invoke('cleanup_stale_notes').catch((e) => {
+    console.warn('启动媒体清理失败', e)
+  })
+
   // 冷更新：遵循「启动时检查更新」开关（config.json 的 update.check_on_start）
   // 遮罩收掉后再异步检查，读配置失败按默认开启处理，失败静默、不阻塞启动
   try {
@@ -1782,7 +1992,7 @@ onMounted(async () => {
   // 2. 再走「关闭栈」——关掉最上面一个打开中的界面（互传发送/接收、设置、批处理短语，
   //    以及 PhrasePage 内的添加/修改表单，后开先关）；
   // 3. 栈空则回退 WebView 历史——笔记编辑器/管理模式各自压过历史记录，
-  //    由 main.js 的 popstate 消费并关闭（沿用原有机制，行为不变）；
+  //    由 main.js 的 popstate 消费并关闭（编辑器未保存确认也在那里统一处理）；
   // 4. 没有历史可退 → 退出应用，与系统默认行为一致。
   try {
     const backListener = await onBackButtonPress(async ({ canGoBack }) => {
@@ -1799,10 +2009,20 @@ onMounted(async () => {
       if (canGoBack) {
         window.history.back()
       } else {
+        // 退到桌面但不销毁 WebView：exit(0) 在安卓上会 finishAffinity()，
+        // 紧接着重新进入时旧 WebView 销毁与新实例初始化抢 native mutex → FORTIFY abort 闪退。
+        // minimize_to_back 调 moveTaskToBack(true)，只切后台，再进来直接恢复。
         try {
-          await exit(0)
+          await invoke('minimize_to_back')
         } catch (e) {
-          console.warn('退出应用失败', e)
+          // 兜底：native 还是旧版（没有 minimize_to_back command）时退回原来的退出行为，
+          // 保证返回键不会完全失灵。重新编译 native 后就会走 moveTaskToBack 不闪退。
+          console.warn('退到后台失败，回退 exit', e)
+          try {
+            await exit(0)
+          } catch (e2) {
+            console.warn('退出应用失败', e2)
+          }
         }
       }
     })
@@ -1839,10 +2059,80 @@ onMounted(async () => {
       batch_drag_over.value = false
     }
   }, 250)
+  // 对方发来传输请求：直接加入接收设备列表（不弹窗），提示用户去选中并点导入。
+  unlisteners.push(
+    await listen('transfer_request', async (e: any) => {
+      const fromDevice = e.payload?.fromDevice || '未知设备'
+      const dev = e.payload?.device
+      const rid = e.payload?.requestId
+      // 记住该设备最新一轮请求：完成事件到达时据此判断是不是最新一轮
+      if (dev && rid) latestRequestByDevice.set(dev, rid)
+      await refreshReceived()
+      ElMessage({ message: `收到来自 ${fromDevice} 的传输请求，请在接收面板选择`, type: 'info', offset: 50, duration: 2500 })
+    })
+  )
+  // 发送端取消：接收端把该设备从待接收列表移除；若该设备已被接受、
+  // 停在「正在接收文件...」等待里，则按 requestId 标记中止解除轮询。
+  // 只有 accepted=true（已接受、正在传）才置 abortedDevices——半截文件不可导入。
+  unlisteners.push(
+    await listen('transfer_cancelled', async (e: any) => {
+      const dev = e.payload?.device
+      const rid = e.payload?.requestId
+      if (e.payload?.accepted && dev) {
+        if (rid) abortedRequests.add(rid)
+        abortedDevices.add(dev)
+      }
+      await refreshReceived()
+    })
+  )
+  // 某设备文件全部落盘（manifest 到达）：按 requestId 标记完成，解除导入等待。
+  // 新一轮完整到达 → 清掉该设备上一轮的半截文件标记（数据已被完整覆盖）。
+  // 不在这里关遮罩：多设备并发时第一台完成就把「正在接收文件...」关掉，
+  // 剩下的还在传；统一由 onImportButtonClick 等全部到齐后关闭。
+  unlisteners.push(
+    await listen('transfer_complete', (e: any) => {
+      const dev = e.payload?.device || e.payload?.fromDevice
+      const rid = e.payload?.requestId
+      // 用户已主动取消等待的请求：不认这次完成，保留半截文件标记不导入，
+      // 否则「已取消等待，已接收的文件未导入」的提示会与实际行为矛盾。
+      if (rid && userCanceledRequests.has(rid)) return
+      if (rid) completedRequests.add(rid)
+      // 只有到达的是该设备「最新一轮」的完成事件，才清掉半截文件标记；
+      // 上一轮延迟到达的完成事件不能清，否则会把本轮已中止的半截数据放行导入。
+      if (dev && (!rid || latestRequestByDevice.get(dev) === rid)) abortedDevices.delete(dev)
+    })
+  )
+  // 导入进度：接收互传导入 / zip 导入按文件数汇报，更新遮罩文案。
+  // 只在 importing=true（主导入命令执行中）时生效，避免解决冲突阶段的迟到事件覆盖文案。
+  unlisteners.push(
+    await listen('import_progress', (e: any) => {
+      if (!importing.value) return
+      const cur = Number(e.payload?.current) || 0
+      const total = Number(e.payload?.total) || 0
+      if (total > 0) loading_text.value = `正在导入数据... (${cur}/${total})`
+    })
+  )
+  // 发送端进入等待阶段 / 真正开始传输：控制按钮文案与发送遮罩。
+  // 双重守卫：流程已结束（sendWaiting=false）或事件不属于当前轮次（sessionId 不匹配）
+  // 都视为迟到事件直接丢弃，避免误挂「正在发送文件...」遮罩且无人关闭。
+  unlisteners.push(
+    await listen('send_waiting', (e: any) => {
+      if (!sendWaiting.value) return
+      if (e.payload?.sessionId !== activeSendSessionId) return
+      sendWaiting.value = true
+    })
+  )
+  unlisteners.push(
+    await listen('send_transfer_started', (e: any) => {
+      if (!sendWaiting.value) return
+      if (e.payload?.sessionId !== activeSendSessionId) return
+      sendLoading.value = true
+      loading_text.value = '正在发送文件...'
+    })
+  )
   unlisteners.push(
     await listen('file_received', (e: any) => {
       const dev = e.payload?.from_device || '未知设备'
-      console.log('file_received', e.payload)
       // 同一设备只弹一次提醒，避免 phrase_db.db / note_db.db 各弹一次
       if (!notifiedDevices.has(dev)) {
         notifiedDevices.add(dev)

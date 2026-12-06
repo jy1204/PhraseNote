@@ -11,7 +11,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 use uuid;
 use zip::ZipArchive;
 
@@ -83,6 +83,10 @@ pub async fn import_subject_zip(
     // 先把所有条目读进内存（db 文件很小），便于按 manifest 派发到不同导入函数
     let mut entries: HashMap<String, Vec<u8>> = HashMap::new();
     let mut manifest_bytes: Option<Vec<u8>> = None;
+    // zip 内 note/ 前缀的文件（main.html / img / video）解到临时目录，
+    // 供 import_note_bytes 按旧 folder_id/note_id 还原文件树。
+    let note_extracted = tmp_root.join("note_extracted");
+    let mut has_note_assets = false;
 
     for i in 0..archive.len() {
         if cancel.load(Ordering::SeqCst) {
@@ -105,6 +109,24 @@ pub async fn import_subject_zip(
             continue;
         }
 
+        // note/ 前缀：笔记正文与媒体，落到临时目录（去掉 note/ 前缀）
+        if name.starts_with("note/") {
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+            let rel = &name["note/".len()..];
+            // 防 zip-slip：拒绝 .. 与绝对路径
+            if !rel.is_empty() && !rel.starts_with('/') && !rel.split('/').any(|s| s == "..") {
+                let dest = note_extracted.join(rel);
+                if let Some(parent) = dest.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                if fs::write(&dest, &buf).is_ok() {
+                    has_note_assets = true;
+                }
+            }
+            continue;
+        }
+
         // 只处理 .db
         if !name.ends_with(".db") {
             continue;
@@ -114,6 +136,7 @@ pub async fn import_subject_zip(
         entry.read_to_end(&mut buf).map_err(|e| e.to_string())?;
         entries.insert(name, buf);
     }
+    let extracted_note_root: Option<PathBuf> = if has_note_assets { Some(note_extracted) } else { None };
 
     // 解析 manifest；若无则回退到「按表嗅探」（兼容无 manifest 的旧备份）
     let mut tasks: Vec<(String, String, Vec<u8>)> = Vec::new(); // (module, path, bytes)
@@ -163,7 +186,9 @@ pub async fn import_subject_zip(
     // 保证一个 keyword 只产出一条冲突或一条静默写入。
     let mut phrase_groups: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
 
-    for (module, name, bytes) in tasks {
+    // 按文件数汇报进度：total 为本次要导入的文件总数，每处理完一个 +1。
+    let total_files = tasks.len();
+    for (idx, (module, name, bytes)) in tasks.into_iter().enumerate() {
         if cancel.load(Ordering::SeqCst) {
             return Err("用户取消了导入".into());
         }
@@ -178,6 +203,7 @@ pub async fn import_subject_zip(
                 "导入目录",
                 &mut imported,
                 &mut skipped,
+                extracted_note_root.as_deref(),
             ) {
                 Ok(()) => {}
                 Err(e) => {
@@ -191,6 +217,11 @@ pub async fn import_subject_zip(
                 skipped += 1;
             }
         }
+        // 每个文件处理完推进一步（含跳过/失败的，进度按「已处理文件数」走）
+        let _ = app.emit(
+            "import_progress",
+            serde_json::json!({ "current": idx + 1, "total": total_files }),
+        );
     }
 
     // 统一处理短语分组：同批合并 → 判重 → 冲突收集 / 静默写入
@@ -520,7 +551,9 @@ pub async fn import_received_files(
     // 「同批合并 → 判重」，避免跨文件同 keyword 自己跟自己冲突。
     let mut phrase_sources: Vec<Vec<u8>> = Vec::new();
 
-    for file in &targets {
+    // 按文件数汇报进度：total 为本次选中的文件总数，每处理完一个 +1。
+    let total_files = targets.len();
+    for (idx, file) in targets.iter().enumerate() {
         if cancel.load(Ordering::SeqCst) {
             return Err("用户取消了导入".into());
         }
@@ -534,12 +567,18 @@ pub async fn import_received_files(
         match module.as_str() {
             // 笔记：不查重，目录重命名为「设备名-原名」后整体并入主笔记库
             "note" => {
+                // 接收端把 note 文件树落在 _received/{device}/note/ 下，
+                // 还原时把该目录作为源，按新 id 复制正文/媒体。
+                let note_src = device_dir_of(Path::new(&file.saved_path))
+                    .map(|d| d.join("note"))
+                    .filter(|d| d.is_dir());
                 if let Err(e) = crate::english::note::import_note_bytes(
                     &bytes,
                     &app,
                     &file.from_device,
                     &mut imported,
                     &mut skipped,
+                    note_src.as_deref(),
                 ) {
                     println!("[import] note 导入失败: {}", e);
                     skipped += 1;
@@ -555,6 +594,11 @@ pub async fn import_received_files(
                 skipped += 1;
             }
         }
+        // 每个文件处理完推进一步（含跳过/失败的，进度按「已处理文件数」走）
+        let _ = app.emit(
+            "import_progress",
+            serde_json::json!({ "current": idx + 1, "total": total_files }),
+        );
     }
 
     if !phrase_sources.is_empty() {

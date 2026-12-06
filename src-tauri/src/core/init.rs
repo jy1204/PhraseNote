@@ -315,6 +315,12 @@ pub fn ensure_init_and_migrate(app: &tauri::AppHandle) -> Result<(), String> {
     // 工作库根目录（data/）用于放 db；init.json 另有自己的目录（桌面=exe 同目录）
     let dr = data_root(app)?;
     let _ = fs::create_dir_all(&dr);
+
+    // 笔记文件根目录 + default 文件夹：应用初始化时即创建（不依赖点进笔记页）。
+    // 失败仅告警不阻断启动，后续 load_note_tree 也有兜底补建。
+    if let Err(e) = crate::english::note::ensure_note_root(app) {
+        eprintln!("[init] 创建笔记文件目录失败：{}", e);
+    }
     let init_path = init_json_path(app)?;
     if let Some(p) = init_path.parent() {
         let _ = fs::create_dir_all(p);

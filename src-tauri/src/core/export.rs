@@ -17,6 +17,29 @@ use crate::core::paths::{collect_db_files, get_subject_dir, module_of_file, EXPO
 #[cfg(target_os = "android")]
 use crate::core::saf::copy_local_to_content_uri;
 
+/// 递归收集 dir 下所有文件，zip 内路径为 `note/<相对 dir 的路径>`（统一 / 分隔）。
+fn collect_all_files(
+    dir: &std::path::Path,
+    _subject: &std::path::Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> std::io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_all_files(&path, _subject, out)?;
+        } else {
+            let rel = path
+                .strip_prefix(dir)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((format!("note/{}", rel), path));
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn export_subject_dirs(app: AppHandle, save_path: String) -> Result<usize, String> {
     let subject_dir = get_subject_dir(&app)?;
@@ -34,7 +57,16 @@ pub async fn export_subject_dirs(app: AppHandle, save_path: String) -> Result<us
         collect_db_files(&subject_dir, &dir, &mut files).map_err(|e| e.to_string())?;
     }
 
-    if files.is_empty() {
+    // 1.1 收集笔记文件树（subject/note/**），zip 内以 note/ 前缀存放。
+    //     导入端据此按旧 folder_id/note_id 还原正文和媒体。
+    let mut note_files: Vec<(String, PathBuf)> = Vec::new();
+    let note_root = subject_dir.join("note");
+    if note_root.is_dir() {
+        collect_all_files(&note_root, &subject_dir, &mut note_files)
+            .map_err(|e| e.to_string())?;
+    }
+
+    if files.is_empty() && note_files.is_empty() {
         return Err("没有可导出的数据".into());
     }
 
@@ -89,6 +121,13 @@ pub async fn export_subject_dirs(app: AppHandle, save_path: String) -> Result<us
         zip.write_all(&data).map_err(|e| e.to_string())?;
     }
 
+    // 写入笔记文件树（note/ 前缀，相对 subject/note/ 的路径）
+    for (rel, path) in &note_files {
+        let data = fs::read(path).map_err(|e| e.to_string())?;
+        zip.start_file(rel, options).map_err(|e| e.to_string())?;
+        zip.write_all(&data).map_err(|e| e.to_string())?;
+    }
+
     // 写入 manifest.json（导入端据此按 module 派发到不同导入函数）
     zip.start_file("manifest.json", options).map_err(|e| e.to_string())?;
     zip.write_all(manifest_str.as_bytes()).map_err(|e| e.to_string())?;
@@ -102,6 +141,6 @@ pub async fn export_subject_dirs(app: AppHandle, save_path: String) -> Result<us
         let _ = fs::remove_file(&local_zip_path);
     }
 
-    println!("[export] 已导出 {} 个文件到 {}", files.len(), local_zip_path);
-    Ok(files.len())
+    println!("[export] 已导出 {} 个 db + {} 个笔记文件到 {}", files.len(), note_files.len(), local_zip_path);
+    Ok(files.len() + note_files.len())
 }

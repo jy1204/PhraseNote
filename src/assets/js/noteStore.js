@@ -167,3 +167,45 @@ export async function updateNoteContentDb(id, content) {
   if (!isTauri) return
   await invoke('update_note_content', { id, content })
 }
+
+// 清理指定笔记中不再被引用的图片/视频（退出编辑器时调用）。
+// 返回删除的文件数量。
+export async function cleanupNoteMedia(noteId) {
+  if (!isTauri) return 0
+  return await invoke('cleanup_note_media', { note_id: noteId })
+}
+
+// 启动兜底：清理所有「脏」笔记（上次强杀/崩溃没走到退出清理的）。
+// 只处理没有 .media_clean 标记的笔记，正常情况几乎零开销。
+export async function cleanupStaleNotes() {
+  if (!isTauri) return 0
+  return await invoke('cleanup_stale_notes')
+}
+
+// 保存笔记媒体（图片/视频）到笔记文件夹的 img/ 或 video/ 下。
+// file 是浏览器 File 对象；读成 base64 交给后端用 uuid 命名落盘，
+// 后端返回应用内 asset URL，供编辑器直接插入显示。
+//
+// ★ 两端统一用 base64：Android 不支持 Tauri IPC raw body（官方限制），
+//   传 Uint8Array 会被序列化成 Json、后端 Raw 校验失败。
+//   FileReader.readAsDataURL 是浏览器原生编码（C++ 实现），比 Array.from 数字数组快一个量级。
+export async function saveNoteMedia(noteId, kind, file) {
+  // 用 FileReader 原生读成 data URL，切掉 "data:<mime>;base64," 前缀取纯 base64。
+  // 浏览器 dev 与 Tauri 都走这一步：dev 直接返回 data URL 显示，Tauri 则传给后端落盘。
+  const dataUrl = await new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result || ''))
+    reader.onerror = () => reject(new Error('读取文件失败'))
+    reader.readAsDataURL(file)
+  })
+  if (!isTauri) return dataUrl
+  const comma = dataUrl.indexOf(',')
+  const dataB64 = comma >= 0 ? dataUrl.slice(comma + 1) : ''
+  // 元数据全放 JSON 参数（不再用 headers），中文文件名无需编码，两端一致。
+  return await invoke('save_note_media', {
+    note_id: noteId,
+    kind,
+    file_name: file.name || 'asset',
+    data_b64: dataB64,
+  })
+}

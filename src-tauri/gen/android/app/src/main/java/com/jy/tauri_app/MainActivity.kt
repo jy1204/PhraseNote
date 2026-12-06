@@ -1,16 +1,36 @@
 package com.jy.tauri_app
 
+import android.app.Activity
 import android.net.wifi.WifiManager
 import android.os.Bundle
 import android.util.Log
 import androidx.activity.enableEdgeToEdge
+import java.lang.ref.WeakReference
 
 class MainActivity : TauriActivity() {
   private var multicastLock: WifiManager.MulticastLock? = null
 
+  companion object {
+    // 静态持有当前 Activity（弱引用，避免泄漏），供 Rust 经 JNI 调用 moveTaskToBack。
+    private var currentActivity: WeakReference<Activity>? = null
+
+    /**
+     * 安卓返回键「退桌面」入口：由 Rust 经 JNI 调用。
+     * 用 moveTaskToBack 把整个 task 切到后台，Activity 与 WebView 都保留不销毁。
+     * 不用 finish/finishAffinity——那样会销毁 WebView，紧接着重新进入时
+     * Chromium 的销毁与新实例初始化争抢 native mutex，触发 FORTIFY abort 闪退。
+     */
+    @JvmStatic
+    fun moveToBack(): Boolean {
+      val activity = currentActivity?.get() ?: return false
+      return activity.moveTaskToBack(true)
+    }
+  }
+
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
+    currentActivity = WeakReference(this)
     holdMulticastLock()
   }
 

@@ -17,6 +17,7 @@ import './assets/css/element-plus-theme.css';
 import router from './assets/js/router.js'
 import { platform } from '@tauri-apps/plugin-os';
 import { currentPlatformRef, selectedNote, backNote, manageMode, exitManage } from './assets/js/index.js'
+import { requestCloseNote } from './assets/js/noteGuard.js'
 import * as ElementPlusIconsVue from '@element-plus/icons-vue'
 
 const currentPlatform = await platform();
@@ -27,9 +28,15 @@ currentPlatformRef.value = currentPlatform
 // 拦截安卓硬件返回键：编辑器打开时，系统返回键会先回退 WebView 历史，
 // 命中下面的 popstate —— 此时我们只关掉编辑器（或回到上一条笔记），而不是退出应用。
 // 列表页没有我们压入的历史记录，popstate 不会触发，返回键仍由系统默认处理（退出应用）。
-window.addEventListener('popstate', () => {
+window.addEventListener('popstate', async () => {
   if (selectedNote.value) {
-    // 编辑器打开：返回键关掉编辑器（或回到上一条笔记）
+    // 编辑器打开：先过未保存守卫。用户点「取消」时历史已被浏览器回退，
+    // 需重新压回一条 pnEditor 记录，保证编辑器还在、下次返回仍能正常关闭。
+    if (!(await requestCloseNote())) {
+      window.history.pushState({ pnEditor: true }, '');
+      return;
+    }
+    // 返回键关掉编辑器（或回到上一条笔记）
     backNote();
   } else if (manageMode.value) {
     // 管理模式：返回键直接取消管理模式（浏览器已自动消费 enterManage 压入的历史，无需再 back）

@@ -3,6 +3,8 @@ import { ElMessage } from 'element-plus'
 import { Editor, Toolbar } from '@wangeditor/editor-for-vue'
 import { Boot } from '@wangeditor/editor'
 import '@wangeditor/editor/dist/css/style.css'
+import { selectedNote } from './index.js'
+import { saveNoteMedia } from './noteStore.js'
 
 // ------------------------------------------------------------
 // 富文本工具栏里的「搜索」按钮：唤起 App 的全局查找栏。
@@ -293,50 +295,49 @@ export function useNotePage() {
     // 在工具栏末尾追加自定义「搜索」按钮（与菜单栏的全局搜索同一查找栏）
     insertKeys: { index: 100, keys: ['pnSearch'] },
   }
-  // 图片/视频上传：项目没有笔记媒体上传接口，wangEditor 默认 server 为空、
-  // base64LimitSize=0，选完文件无处可去。改用 FileReader 读成 data URI 内联进笔记，
-  // 这样媒体随笔记内容一起保存 / 备份 / 互传，不依赖本机文件路径。
-  // 代价是大文件会撑大笔记，因此设了大小上限并给出提示。
+  // 图片/视频上传：落到当前笔记文件夹的 img/ 或 video/ 下（uuid 命名），
+  // 后端返回 asset://localhost/... 应用内 URL，编辑器据此显示。
+  // main.html 里只存相对路径（img/uuid.png），由后端在保存时还原，故正文与文件一起备份/互传。
   const MAX_IMAGE_SIZE = 10 * 1024 * 1024
   const MAX_VIDEO_SIZE = 50 * 1024 * 1024
-  function fileToDataUrl(file) {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader()
-      reader.onload = () => resolve(String(reader.result || ''))
-      reader.onerror = () => reject(new Error('读取文件失败'))
-      reader.readAsDataURL(file)
-    })
-  }
   const editorConfig = {
     placeholder: '请输入内容...',
     MENU_CONF: {
       uploadImage: {
         async customUpload(file, insertFn) {
           if (file.size > MAX_IMAGE_SIZE) { ElMessage.error('图片不能超过 10MB'); return }
+          const noteId = selectedNote.value?.id
+          if (!noteId) { ElMessage.error('请先打开一篇笔记再插入图片'); return }
           try {
-            const url = await fileToDataUrl(file)
+            const url = await saveNoteMedia(noteId, 'img', file)
             insertFn(url, file.name, '')
           } catch (e) {
-            ElMessage.error('图片读取失败：' + (e?.message || e))
+            ElMessage.error('图片保存失败：' + (e?.message || e))
           }
         },
       },
       uploadVideo: {
         async customUpload(file, insertFn) {
           if (file.size > MAX_VIDEO_SIZE) { ElMessage.error('视频不能超过 50MB'); return }
+          const noteId = selectedNote.value?.id
+          if (!noteId) { ElMessage.error('请先打开一篇笔记再插入视频'); return }
           try {
-            const url = await fileToDataUrl(file)
+            const url = await saveNoteMedia(noteId, 'video', file)
             insertFn(url, '')
           } catch (e) {
-            ElMessage.error('视频读取失败：' + (e?.message || e))
+            ElMessage.error('视频保存失败：' + (e?.message || e))
           }
         },
       },
     },
   }
 
+  // handleCreated 里挂的文档级监听器，卸载时必须摘掉，避免切换笔记后残留
+  let cleanupSelectHide = () => {}
+
   // 组件销毁时，也及时销毁编辑器
   onBeforeUnmount(() => {
+    cleanupSelectHide()
     const editor = editorRef.value
     if (editor == null) return
     editor.destroy()
@@ -344,6 +345,97 @@ export function useNotePage() {
 
   const handleCreated = (editor) => {
     editorRef.value = editor // 记录 editor 实例，重要！
+
+    // 撤销粒度：wangEditor/Slate 默认按「相邻 offset」把连续 insert_text 合并成
+    // 一个批次，于是快速输入 aa11 也会一次撤销全清。这里让每个文字增删操作
+    // 都独立成批：临时腾空撤销栈，使 slate-history 把本次操作当作新批次，
+    // 再把旧批次按原顺序放回、新批次压栈。这样逐字输入就逐字撤销，粘贴/输入法
+    // 一次提交多个字符仍是一次撤销，符合常规文本编辑习惯。
+    const rawApply = editor.apply.bind(editor)
+    const HISTORY_LIMIT = 100
+    const isTextOp = (op) => op && (op.type === 'insert_text' || op.type === 'remove_text')
+
+    editor.apply = (op) => {
+      const history = editor.history
+      const undos = history && history.undos
+      if (!isTextOp(op) || !Array.isArray(undos)) return rawApply(op)
+
+      const saved = undos.splice(0, undos.length)
+      const result = rawApply(op)
+      const fresh = undos.splice(0, undos.length)
+
+      // 上一次若只留下了选区变化，并入本次文字批次，避免多出一步「只移动光标」的撤销。
+      // rawApply 未产生新批次（如 undo/redo 回放中）时不要动历史栈。
+      if (fresh.length) {
+        while (
+          saved.length &&
+          saved[saved.length - 1].length &&
+          saved[saved.length - 1].every((o) => o.type === 'set_selection')
+        ) {
+          fresh.unshift(...saved.pop())
+        }
+      }
+
+      for (const batch of saved) undos.push(batch)
+      for (const batch of fresh) undos.push(batch)
+      while (undos.length > HISTORY_LIMIT) undos.shift()
+      return result
+    }
+
+    // 工具栏可展开菜单（select 下拉：字体/行高等；dropPanel：颜色/表情等）：
+    // 点一次展开、再点一次收起。wangEditor 的按钮 click 处理器都会先
+    // hidePanelOrModal() 再 toggle，二次点击时 isShow 被提前置 false，面板随即
+    // 又被重新展开；且 PanelAndModal.hide() 有 200ms 保护窗，刚展开就点第二次
+    // 会被直接忽略。两种情况都导致「点第二次收不起」。
+    // 这里在捕获阶段识别「面板已展开时的再次点击」，拦下 wangEditor 默认处理，
+    // 跨过保护窗后统一 hidePanelOrModal，确保 toggle 生效。普通工具栏按钮没有
+    // 面板，不影响原有行为。
+    const onMenuToggleClick = (e) => {
+      const target = e.target
+      if (!target || typeof target.closest !== 'function') return
+      const btn = target.closest('.w-e-bar-item button')
+      if (!btn) return
+      const barItem = btn.closest('.w-e-bar-item')
+      if (!barItem) return
+      const panels = barItem.querySelectorAll('.w-e-select-list, .w-e-drop-panel')
+      let hasVisiblePanel = false
+      for (const panel of panels) {
+        if (getComputedStyle(panel).display !== 'none') {
+          hasVisiblePanel = true
+          break
+        }
+      }
+      // 面板当前不可见 → 这次是「展开」，交给 wangEditor 默认处理
+      if (!hasVisiblePanel) return
+      // 面板当前可见 → 这次是「收起」，阻止默认处理，延时跨过 200ms 保护窗后收起
+      e.preventDefault()
+      e.stopImmediatePropagation()
+      setTimeout(() => {
+        if (editorRef.value === editor) editor.hidePanelOrModal()
+      }, 220)
+    }
+    document.addEventListener('click', onMenuToggleClick, true)
+
+    // 所有可展开面板（select 下拉 + dropPanel 弹出）点完选项后统一收起。
+    // wangEditor 的下拉/弹出选项点击后只执行 menu.exec，不主动 hide；平时靠
+    // editor.on('change') 顺带隐藏，但选「默认」、点当前颜色/表情等值往往不产生
+    // 实际内容变化，且 PanelAndModal.hide 在面板显示不足 200ms 时会拒绝隐藏，
+    // 于是面板卡住。这里捕获两类面板内的所有 li 选项点击，延时跨过 200ms
+    // 保护窗后强制收起，保证所有功能选项行为一致。
+    const onMenuOptionClick = (e) => {
+      const target = e.target
+      if (!target || typeof target.closest !== 'function') return
+      if (!target.closest('.w-e-select-list li, .w-e-drop-panel li')) return
+      setTimeout(() => {
+        if (editorRef.value === editor) editor.hidePanelOrModal()
+      }, 220)
+    }
+    document.addEventListener('click', onMenuOptionClick, true)
+    cleanupSelectHide = () => {
+      document.removeEventListener('click', onMenuToggleClick, true)
+      document.removeEventListener('click', onMenuOptionClick, true)
+      cleanupSelectHide = () => {}
+    }
   }
 
   return {

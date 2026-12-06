@@ -190,3 +190,222 @@
     color: var(--pn-text) !important;
     border-color: var(--pn-border) !important;
 }
+/* 未保存确认弹窗：el-dialog teleport 到 body，样式需用全局类而非 .note-editor 后代 */
+.pn-leave-dialog {
+    border-radius: var(--pn-radius-lg);
+}
+.pn-leave-dialog .el-dialog__header {
+    padding-bottom: 8px;
+}
+.pn-leave-dialog .el-dialog__body {
+    padding-top: 4px;
+    padding-bottom: 12px;
+}
+.pn-leave-dialog .leave-dialog-text {
+    line-height: 1.7;
+    color: var(--pn-text-secondary, var(--pn-text));
+}
+.pn-leave-dialog .el-dialog__footer {
+    padding-top: 4px;
+}
+
+/* ============================================================
+   媒体尺寸：按真实正文区高度自适应，而不是按整屏高度硬算
+   ------------------------------------------------------------
+   手机端工具栏会换行，顶部实际高度远大于固定 104px；此前按
+   100vh - 104px 设高会把原生控制条顶到可视区外。现在由组件
+   用 ResizeObserver 写入 --pn-media-max-height，媒体始终留在
+   可见正文区内；用户双指缩放时写入的行内尺寸优先。
+   ============================================================ */
+.note-editor .w-e-text-container [data-slate-editor] img,
+.note-editor .w-e-text-container [data-slate-editor] video {
+    width: 100%;
+    height: auto;
+    max-width: 100%;
+    max-height: var(--pn-media-max-height, calc(100vh - 180px));
+    object-fit: contain;
+    /* 单指滑动照常滚动正文；双指缩放时只在 pointermove 里阻止默认行为 */
+    touch-action: pan-y;
+    -webkit-user-select: none;
+    user-select: none;
+}
+/* 视频未播放时也必须是不透明底：避免透明区域点击穿透到可编辑正文触发输入 */
+.note-editor .w-e-text-container [data-slate-editor] video {
+    background: #000;
+}
+/* 视频外层容器：去掉 wangEditor 默认的上边距，避免撑出多余空白；
+   黑底铺满，点到留白区也不会落进编辑器 */
+.note-editor .w-e-text-container [data-slate-editor] .w-e-textarea-video-container {
+    margin: 0;
+    padding: 0;
+    border: none;
+    background: #000;
+}
+
+/* ============================================================
+   视频控制条：贴在画面底部的一条紧凑工具带
+   - 常驻：播放 / 时间 / 进度 / 全屏 / 更多
+   - 次要：音量 / 静音 / 倍速 / 缩放 / 收起，收进「更多」
+   位置由 updateVideoBarPos() 按真实视频矩形写入 style。
+   ============================================================ */
+.pn-video-bar {
+    position: fixed;
+    z-index: 1600;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    box-sizing: border-box;
+    padding: 6px 8px;
+    border-radius: 14px;
+    background: var(--pn-glass-bg, rgba(13,27,46,.86));
+    border: 0.5px solid var(--pn-border, rgba(255,255,255,.18));
+    box-shadow: var(--pn-shadow-pop, 0 12px 36px rgba(0,0,0,.35));
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    color: var(--pn-text, #fff);
+    transition: opacity 180ms ease-out, transform 180ms ease-out;
+}
+.pn-video-bar-hidden {
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(6px);
+}
+.pn-vc-btn {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border: 0;
+    border-radius: 9px;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+    transition: background-color 150ms ease-out, transform 150ms ease-out;
+}
+.pn-vc-btn svg {
+    width: 18px;
+    height: 18px;
+    fill: currentColor;
+}
+.pn-vc-btn:hover {
+    background: var(--pn-primary-soft, rgba(31,166,255,.08));
+}
+.pn-vc-btn:active {
+    transform: scale(.92);
+}
+.pn-vc-primary {
+    background: var(--pn-primary-strong, var(--pn-primary, #3b82f6));
+    color: var(--pn-text-invert, #fff);
+}
+.pn-vc-primary:hover {
+    background: var(--pn-primary-hover, var(--pn-primary, #3b82f6));
+}
+.pn-vc-time {
+    flex: 0 0 auto;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    color: var(--pn-text-secondary, inherit);
+    white-space: nowrap;
+}
+.pn-vc-seek {
+    flex: 1 1 60px;
+    min-width: 44px;
+    height: 4px;
+    accent-color: var(--pn-primary, #3b82f6);
+    cursor: pointer;
+}
+/* 倍速：文字按钮，宽度固定避免切换时控制条跳动 */
+.pn-vc-rate {
+    width: auto;
+    min-width: 40px;
+    padding: 0 6px;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+}
+/* 音量滑块：紧贴音量图标，桌面与手机都保持紧凑 */
+.pn-vc-volume {
+    flex: 0 1 60px;
+    min-width: 38px;
+    width: 60px;
+    max-width: 60px;
+    accent-color: var(--pn-primary, #3b82f6);
+    cursor: pointer;
+}
+/* 手机窄屏：时间缩短显示、音量滑块收窄，保证一行放得下 */
+@media (max-width: 420px) {
+    .pn-video-bar { gap: 5px; padding: 6px; }
+    .pn-vc-btn { width: 30px; height: 30px; }
+    .pn-vc-volume { flex-basis: 40px; width: 40px; max-width: 40px; min-width: 32px; }
+    .pn-vc-rate { min-width: 34px; padding: 0 4px; font-size: 11px; }
+}
+
+/* 视频全屏：用独立节点铺满视口。
+   不要把正文里的 video 改成 position:fixed——wangEditor 的 contentEditable /
+   overflow 父层在 Android WebView 上会让视频表面变黑，且行内 !important
+   尺寸也无法被样式表覆盖。正文 video 只暂停，不参与布局变化。 */
+.pn-video-fs-layer {
+    position: fixed;
+    inset: 0;
+    z-index: 1550;
+    background: #000;
+}
+.pn-video-fs-player {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    background: #000;
+    touch-action: none;
+}
+
+/* ============================================================
+   图片全屏查看：手势优先（双击缩放 / 双指缩放 / 拖动平移）
+   只保留一个关闭按钮；缩放只作用于查看层，不写回正文。
+   ============================================================ */
+.pn-image-viewer {
+    position: fixed;
+    inset: 0;
+    z-index: 1500;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--pn-overlay, rgba(0,0,0,.88));
+    padding: 16px;
+}
+.pn-image-viewer-img {
+    max-width: 92vw;
+    max-height: 82vh;
+    object-fit: contain;
+    touch-action: none;
+    transform-origin: center;
+    will-change: transform;
+    /* 过渡由组件内联 style 控制：手势中 none（跟手），松手后 180ms ease-out */
+}
+.pn-viewer-close {
+    position: absolute;
+    top: calc(12px + env(safe-area-inset-top, 0px));
+    right: 12px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 40px;
+    height: 40px;
+    padding: 0;
+    border: 0.5px solid var(--pn-border, rgba(255,255,255,.18));
+    border-radius: 50%;
+    background: var(--pn-glass-bg, rgba(13,27,46,.86));
+    color: var(--pn-text, #fff);
+    cursor: pointer;
+}
+.pn-viewer-close svg {
+    width: 20px;
+    height: 20px;
+    fill: currentColor;
+}
+.pn-viewer-close:active {
+    transform: scale(.92);
+}

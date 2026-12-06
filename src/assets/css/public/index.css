@@ -1187,7 +1187,9 @@ a:hover {
     transform: translateY(-10px) scale(0.985);
 }
 
-/* ---------- 全屏编辑器开合：上滑淡入 / 下滑淡出 ---------- */
+/* ---------- 全屏编辑器开合：上滑淡入 / 下滑淡出（退出用打开动画的反向） ----------
+   进入与退出位移、时长、缓动完全对称，只是方向相反：
+   打开从下方 18px 淡入到位，退出从原位向下方 18px 淡出。 */
 .pn-editor-enter-active,
 .pn-editor-leave-active {
     transition: opacity var(--pn-duration-base) var(--pn-ease-standard),
@@ -1199,7 +1201,7 @@ a:hover {
 }
 .pn-editor-leave-to {
     opacity: 0;
-    transform: translateY(12px);
+    transform: translateY(18px);
 }
 
 /* ---------- 关键帧 ---------- */
