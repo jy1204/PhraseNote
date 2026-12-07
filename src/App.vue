@@ -1663,6 +1663,16 @@ async function onImportButtonClick() {
         console.warn('清理未完成的接收文件失败', e)
       }
     }
+    // note 资产（视频/图片）不进 received 列表，必须按设备整目录清掉。
+    // 否则半截视频会留在 _received/<device>/note/，下次同设备重试时
+    // 若某一步失败没覆盖到它，就可能被误导入成打不开的视频。
+    if (abortedNames.length > 0) {
+      try {
+        await invoke('clear_received_files_by_devices', { devices: abortedNames })
+      } catch (e) {
+        console.warn('清理未完成设备的接收缓存失败', e)
+      }
+    }
     await hideReceivePanel()
     selectedDevices.value = []
     if (ids.length > 0) await doImport(ids)

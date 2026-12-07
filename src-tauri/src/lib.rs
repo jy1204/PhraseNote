@@ -142,7 +142,7 @@ pub fn run() {
     let my_name = get_device_name();
     println!("[startup] device name = {}", my_name);
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_os::init())
@@ -252,7 +252,18 @@ pub fn run() {
             // mDNS 广播由前端在打开发送/接收面板时调 start_broadcast 手动开启
 
             Ok(())
-        })
+        });
+
+        // Windows/WebView2 对内置 asset 协议的 1MB 分段视频兼容性较差，尤其是
+        // moov 位于文件末尾的大 MP4。视频改走独立媒体协议，按浏览器 Range
+        // 原样返回；Android 仍使用 asset 协议，避免 WebView 重复应用 Range。
+        #[cfg(windows)]
+        let builder = builder.register_asynchronous_uri_scheme_protocol(
+            "note-media",
+            crate::english::note::note_media_protocol,
+        );
+
+        builder
         .invoke_handler(tauri::generate_handler![
             minimize_to_back,
             crate::english::phrase::save_phrase,
@@ -275,6 +286,7 @@ pub fn run() {
             crate::core::device::stop_scan,
             crate::core::import::clear_received_files,
             crate::core::import::clear_received_files_by_ids,
+            crate::core::import::clear_received_files_by_devices,
             crate::core::send::cancel_send,
             crate::core::device::start_broadcast,
             crate::core::device::stop_broadcast,

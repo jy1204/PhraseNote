@@ -1,7 +1,7 @@
 import { onBeforeUnmount, ref, shallowRef } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Editor, Toolbar } from '@wangeditor/editor-for-vue'
-import { Boot } from '@wangeditor/editor'
+import { Boot, SlateEditor } from '@wangeditor/editor'
 import '@wangeditor/editor/dist/css/style.css'
 import { selectedNote } from './index.js'
 import { saveNoteMedia } from './noteStore.js'
@@ -302,6 +302,16 @@ export function useNotePage() {
   const MAX_VIDEO_SIZE = 50 * 1024 * 1024
   const editorConfig = {
     placeholder: '请输入内容...',
+    // wangEditor 内核默认 autoFocus:true，首次渲染 textarea 时会自己 focus（弹软键盘），
+    // 与应用层 loadContent 无关。关掉它：打开笔记不再自动聚焦，需要输入时用户点正文。
+    autoFocus: false,
+    // 图片/视频的操作全部由编辑页自己的「⋯」菜单接管：关掉 wangEditor 自带
+    // 悬浮条，避免窄屏下按钮溢出视口；其余类型（文字/表格等）保留默认配置。
+    hoverbarKeys: {
+      ...(Boot.editorConfig?.hoverbarKeys || {}),
+      image: { menuKeys: [] },
+      video: { menuKeys: [] },
+    },
     MENU_CONF: {
       uploadImage: {
         async customUpload(file, insertFn) {
@@ -355,7 +365,31 @@ export function useNotePage() {
     const HISTORY_LIMIT = 100
     const isTextOp = (op) => op && (op.type === 'insert_text' || op.type === 'remove_text')
 
+    // 图片/视频是 Slate 的 void 节点，wangEditor 会在里面塞一个 data-slate-spacer
+    // 零宽字符占位。点媒体时光标可能落进这个占位里，而 Slate 对 void 内部的
+    // insert_text 是「直接吞掉」——既不显示，也不进 getHtml（删掉媒体文字就没了）。
+    // 这里在选区进入 void 内部的瞬间把它挪到该媒体之后，打字就落在正常文本区。
+    // 只处理折叠光标（拖选不动），避免影响媒体选中态。
+    const redirectVoidSelection = (op) => {
+      if (!op || op.type !== 'set_selection' || !op.newProperties) return op
+      const { anchor, focus } = op.newProperties
+      if (!anchor?.path || !focus?.path) return op
+      if (JSON.stringify(anchor) !== JSON.stringify(focus)) return op
+      for (let depth = anchor.path.length - 1; depth >= 1; depth--) {
+        let node
+        try { node = SlateEditor.node(editor, anchor.path.slice(0, depth))[0] } catch (e) { continue }
+        if (node && SlateEditor.isVoid(editor, node)) {
+          const voidPath = anchor.path.slice(0, depth)
+          const at = SlateEditor.after(editor, voidPath) || SlateEditor.end(editor, [])
+          if (at) return { ...op, newProperties: { anchor: at, focus: at } }
+          break
+        }
+      }
+      return op
+    }
+
     editor.apply = (op) => {
+      op = redirectVoidSelection(op)
       const history = editor.history
       const undos = history && history.undos
       if (!isTextOp(op) || !Array.isArray(undos)) return rawApply(op)

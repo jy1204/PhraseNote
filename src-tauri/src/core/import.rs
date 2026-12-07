@@ -716,3 +716,28 @@ pub async fn clear_received_files_by_ids(
     }
     Ok(())
 }
+
+/// 按设备整目录清理接收缓存：用于「传输未完成」的设备。
+/// note 资产（尤其视频）不进入 received 列表，单靠 file_ids 可能删不干净；
+/// 半截视频若留在暂存区，下一次同设备重试就可能被误当成完整数据导入。
+#[tauri::command]
+pub async fn clear_received_files_by_devices(
+    app: AppHandle,
+    state: State<'_, ReceiveState>,
+    devices: Vec<String>,
+) -> Result<(), String> {
+    let subject_dir = get_subject_dir(&app)?;
+    let received_root = subject_dir.join("_received");
+    {
+        let mut received = state.received.lock().await;
+        received.retain(|f| !devices.contains(&f.device));
+    }
+    for dev in devices {
+        let safe = crate::core::paths::sanitize_device(&dev);
+        let dir = received_root.join(safe);
+        if dir.exists() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+    Ok(())
+}

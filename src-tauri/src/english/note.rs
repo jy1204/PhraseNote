@@ -187,7 +187,17 @@ fn asset_url_for(app: &tauri::AppHandle, abs: &std::path::Path) -> String {
     format!("{}/{}", origin, utf8_percent_encode(&s, NON_ALPHANUMERIC))
 }
 
-/// 把笔记文件夹里 HTML 的相对媒体路径（img/xxx.png）转成 asset URL，供 WebView 显示。
+/// Windows/WebView2 视频专用协议 URL。内置 asset 协议每个 Range 最多返回 1MB，
+/// 对 moov 位于末尾的大 MP4 会出现「文件完整但元数据读不到」的黑屏/00:00。
+/// 独立协议按浏览器请求的 Range 原样返回，且只允许访问 note/video 下的文件。
+#[cfg(windows)]
+fn note_video_url_for(abs: &Path) -> String {
+    use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+    let s = abs.to_string_lossy().replace('\\', "/");
+    format!("http://note-media.localhost/{}", utf8_percent_encode(&s, NON_ALPHANUMERIC))
+}
+
+/// 把笔记文件夹里 HTML 的相对媒体路径（img/xxx.png）转成 WebView 可加载的 URL。
 /// note_dir = note_root/<folder_id>/<note_id>
 fn html_rel_to_asset(app: &tauri::AppHandle, html: &str, note_dir: &Path) -> String {
     rewrite_src_attrs(html, |v| {
@@ -198,8 +208,157 @@ fn html_rel_to_asset(app: &tauri::AppHandle, html: &str, note_dir: &Path) -> Str
         if !(v.starts_with("img/") || v.starts_with("video/")) {
             return None;
         }
-        Some(asset_url_for(app, &note_dir.join(v)))
+        let abs = note_dir.join(v);
+        #[cfg(windows)]
+        if v.starts_with("video/") {
+            return Some(note_video_url_for(&abs));
+        }
+        Some(asset_url_for(app, &abs))
     })
+}
+
+#[cfg(windows)]
+fn note_media_mime(path: &Path) -> &'static str {
+    match path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "m4v" => "video/x-m4v",
+        "avi" => "video/x-msvideo",
+        "mkv" => "video/x-matroska",
+        _ => "video/mp4",
+    }
+}
+
+#[cfg(windows)]
+fn parse_media_range(value: &str, len: u64) -> Option<(u64, u64)> {
+    let spec = value.strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None;
+    }
+    let (start, end) = spec.split_once('-')?;
+    if start.is_empty() {
+        let suffix: u64 = end.parse().ok()?;
+        if suffix == 0 || suffix > len {
+            return None;
+        }
+        Some((len - suffix, len - 1))
+    } else {
+        let start: u64 = start.parse().ok()?;
+        if start >= len {
+            return None;
+        }
+        let end = if end.is_empty() {
+            len - 1
+        } else {
+            let end: u64 = end.parse().ok()?;
+            if end < start {
+                return None;
+            }
+            end.min(len - 1)
+        };
+        Some((start, end))
+    }
+}
+
+/// Windows 视频媒体协议：支持 GET/HEAD 与单段 Range，不设置 asset 协议的 1MB 上限。
+#[cfg(windows)]
+pub fn note_media_protocol(
+    ctx: tauri::UriSchemeContext<tauri::Wry>,
+    request: tauri::http::Request<Vec<u8>>,
+    responder: tauri::UriSchemeResponder,
+) {
+    let app = ctx.app_handle().clone();
+    tauri::async_runtime::spawn(async move {
+        macro_rules! bad {
+            ($status:expr) => {{
+                responder.respond(
+                    tauri::http::Response::builder()
+                        .status($status)
+                        .header("Access-Control-Allow-Origin", "*")
+                        .body(Vec::new())
+                        .unwrap(),
+                );
+                return;
+            }};
+        }
+        let raw_path = percent_encoding::percent_decode(request.uri().path().trim_start_matches('/').as_bytes())
+            .decode_utf8_lossy()
+            .into_owned();
+        let candidate = PathBuf::from(raw_path);
+        let root = match get_note_root(&app).and_then(|p| p.canonicalize().map_err(|e| e.to_string())) {
+            Ok(p) => p,
+            Err(_) => { bad!(tauri::http::StatusCode::INTERNAL_SERVER_ERROR); }
+        };
+        let canonical = match candidate.canonicalize() {
+            Ok(p) => p,
+            Err(_) => { bad!(tauri::http::StatusCode::NOT_FOUND); }
+        };
+        if !canonical.starts_with(&root) {
+            bad!(tauri::http::StatusCode::FORBIDDEN);
+        }
+        let rel = match canonical.strip_prefix(&root) {
+            Ok(p) => p,
+            Err(_) => { bad!(tauri::http::StatusCode::FORBIDDEN); }
+        };
+        let parts: Vec<_> = rel.components().collect();
+        if parts.len() != 4 || parts[2].as_os_str() != "video" {
+            bad!(tauri::http::StatusCode::FORBIDDEN);
+        }
+        let metadata = match tokio::fs::metadata(&canonical).await {
+            Ok(m) => m,
+            Err(_) => { bad!(tauri::http::StatusCode::NOT_FOUND); }
+        };
+        if !metadata.is_file() {
+            bad!(tauri::http::StatusCode::NOT_FOUND);
+        }
+        let len = metadata.len();
+        let range = request.headers().get("range").and_then(|v| v.to_str().ok()).and_then(|v| parse_media_range(v, len));
+        if request.headers().contains_key("range") && range.is_none() {
+            let response = tauri::http::Response::builder()
+                .status(tauri::http::StatusCode::RANGE_NOT_SATISFIABLE)
+                .header("Access-Control-Allow-Origin", "*")
+                .header("Content-Range", format!("bytes */{}", len))
+                .body(Vec::new())
+                .unwrap();
+            responder.respond(response);
+            return;
+        }
+        let (start, end) = range.unwrap_or((0, len.saturating_sub(1)));
+        let read_len = if len == 0 { 0 } else { end + 1 - start };
+        let data = if read_len == 0 {
+            Vec::new()
+        } else {
+            let mut file = match tokio::fs::File::open(&canonical).await {
+                Ok(f) => f,
+                Err(_) => { bad!(tauri::http::StatusCode::NOT_FOUND); }
+            };
+            use tokio::io::{AsyncReadExt, AsyncSeekExt};
+            if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+                bad!(tauri::http::StatusCode::INTERNAL_SERVER_ERROR);
+            }
+            let mut buf = Vec::with_capacity(read_len as usize);
+            if file.take(read_len).read_to_end(&mut buf).await.is_err() {
+                bad!(tauri::http::StatusCode::INTERNAL_SERVER_ERROR);
+            }
+            buf
+        };
+        let mut response = tauri::http::Response::builder()
+            .header("Access-Control-Allow-Origin", "*")
+            .header("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges")
+            .header("Accept-Ranges", "bytes")
+            .header("Content-Type", note_media_mime(&canonical))
+            .header("Cache-Control", "private, max-age=3600");
+        if range.is_some() {
+            response = response
+                .status(tauri::http::StatusCode::PARTIAL_CONTENT)
+                .header("Content-Range", format!("bytes {}-{}/{}", start, end, len));
+        }
+        let response = response
+            .header("Content-Length", data.len())
+            .body(if request.method() == tauri::http::Method::HEAD { Vec::new() } else { data })
+            .unwrap();
+        responder.respond(response);
+    });
 }
 
 /// 单个 src 值：asset URL → 相对笔记文件夹路径（img/xxx.png / video/xxx.mp4）。
@@ -210,7 +369,8 @@ fn asset_url_to_rel(v: &str) -> Option<String> {
     // 兼容三种来源：asset://localhost（Linux/Mac）、http(s)://asset.localhost（Win/Android）
     let is_asset = v.starts_with("asset://localhost")
         || v.contains("://asset.localhost/")
-        || v.contains("://asset.localhost");
+        || v.contains("://asset.localhost")
+        || v.contains("://note-media.localhost");
     if !is_asset {
         return None;
     }
@@ -669,6 +829,10 @@ pub fn save_note_media(
     // 让退出清理/启动兜底把它算进孤儿候选（若最终没被引用就删掉）。
     let _ = fs::remove_file(dir.join(".media_clean"));
 
+    #[cfg(windows)]
+    if kind == "video" {
+        return Ok(note_video_url_for(&saved));
+    }
     Ok(asset_url_for(&app, &saved))
 }
 
@@ -982,6 +1146,25 @@ mod media_ref_tests {
         let normalized = html_asset_to_rel(html);
         assert!(normalized.contains(r#"src="video/abc.mp4""#), "{}", normalized);
         assert!(!normalized.contains("asset.localhost"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_note_media_url_is_normalized() {
+        let html = r#"<video><source src="http://note-media.localhost/F%3A%5Cnotes%5Cn1%5Cvideo%5Cabc.mp4" type="video/mp4"></video>"#;
+        let normalized = html_asset_to_rel(html);
+        assert!(normalized.contains(r#"src="video/abc.mp4""#), "{}", normalized);
+        assert!(!normalized.contains("note-media.localhost"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn media_range_parser_handles_open_and_suffix_ranges() {
+        assert_eq!(super::parse_media_range("bytes=0-", 100), Some((0, 99)));
+        assert_eq!(super::parse_media_range("bytes=90-199", 100), Some((90, 99)));
+        assert_eq!(super::parse_media_range("bytes=-25", 100), Some((75, 99)));
+        assert_eq!(super::parse_media_range("bytes=100-", 100), None);
+        assert_eq!(super::parse_media_range("bytes=0-1,4-5", 100), None);
     }
 
     #[test]

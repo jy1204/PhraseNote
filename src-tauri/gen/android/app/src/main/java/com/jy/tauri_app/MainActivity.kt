@@ -25,6 +25,7 @@ class MainActivity : TauriActivity() {
       val activity = currentActivity?.get() ?: return false
       return activity.moveTaskToBack(true)
     }
+
   }
 
   override fun onCreate(savedInstanceState: Bundle?) {

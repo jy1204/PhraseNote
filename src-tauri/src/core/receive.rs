@@ -349,8 +349,18 @@ async fn handle_upload(
     // 超时与发送端单次上传的 1 小时对齐，避免大视频在慢 Wi-Fi 上被误判；
     // 退出时另有 axum graceful shutdown 主动断连兜底，不会拖住进程退出。
     match tokio::time::timeout(Duration::from_secs(3600), handle_upload_inner(state, multipart)).await {
-        Ok(res) => res,
-        Err(_) => Err("接收超时，连接可能已断开".into()),
+        Ok(res) => {
+            // 落盘失败 / 归属校验失败会在这里留下日志，便于把发送端那句
+            // "error sending request for url" 对应到接收端真实原因。
+            if let Err(e) = &res {
+                eprintln!("[receive] /upload 失败: {}", e);
+            }
+            res
+        }
+        Err(_) => {
+            eprintln!("[receive] /upload 超时，连接可能已断开");
+            Err("接收超时，连接可能已断开".into())
+        }
     }
 }
 
@@ -363,6 +373,9 @@ async fn handle_upload_inner(state: HttpState, mut multipart: Multipart) -> Resu
     let mut from_device = String::new();
     let mut request_id = String::new();
     let mut relative_path = String::new();
+    // 发送端声明的预期字节数：落盘后必须完全相等，防止半截视频被导入。
+    // 旧版发送端不带该字段时为 None，保持兼容。
+    let mut file_size: Option<u64> = None;
 
     while let Some(field) = multipart.next_field().await.map_err(|e| e.to_string())? {
         let name = field.name().unwrap_or("").to_string();
@@ -378,6 +391,11 @@ async fn handle_upload_inner(state: HttpState, mut multipart: Multipart) -> Resu
             }
             "relative_path" => {
                 relative_path = field.text().await.map_err(|e| e.to_string())?;
+            }
+            "file_size" => {
+                let txt = field.text().await.map_err(|e| e.to_string())?;
+                file_size = Some(txt.trim().parse::<u64>()
+                    .map_err(|_| "非法的文件大小字段".to_string())?);
             }
             "file" => {
                 file_name = field.file_name().unwrap_or("unknown.db").to_string();
@@ -409,7 +427,7 @@ async fn handle_upload_inner(state: HttpState, mut multipart: Multipart) -> Resu
                 } else {
                     target_dir.join("english").join(safe_name)
                 };
-                stream_field_to_file(field, &target).await?;
+                stream_field_to_file(field, &target, file_size).await?;
                 saved_path = Some(target);
             }
             _ => {}
@@ -454,6 +472,46 @@ async fn handle_upload_inner(state: HttpState, mut multipart: Multipart) -> Resu
         tokio::fs::write(&manifest_path, &bytes)
             .await
             .map_err(|e| e.to_string())?;
+
+        // 清单验收：manifest 是最后到达的，声明的 note 资产必须全部按预期大小落盘。
+        // 任一 video 少一个字节都不发 transfer_complete，前端就不会把这批数据导入，
+        // 从源头杜绝「未传输完成的视频仍被导入、之后打不开」。
+        let manifest_value: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("清单解析失败: {}", e))?;
+        if let Some(items) = manifest_value.get("items").and_then(|v| v.as_array()) {
+            for item in items {
+                if item.get("module").and_then(|v| v.as_str()) != Some("note-asset") {
+                    continue;
+                }
+                let expected = match item.get("size").and_then(|v| v.as_u64()) {
+                    Some(s) => s,
+                    None => continue, // 旧版清单不带 size，按原流程放行
+                };
+                let rel = item.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                if rel.is_empty()
+                    || rel.starts_with('/')
+                    || rel.contains('\\')
+                    || rel.split('/').any(|s| s == "..")
+                    || !rel.starts_with("note/")
+                {
+                    return Err(format!("清单中的笔记文件路径非法: {}", rel));
+                }
+                let actual_path = state.save_dir.join(&device).join(rel);
+                let actual = match tokio::fs::metadata(&actual_path).await {
+                    Ok(m) => m.len(),
+                    Err(_) => {
+                        return Err(format!("笔记文件 {} 未传输完成（接收端缺少该文件）", rel));
+                    }
+                };
+                if actual != expected {
+                    return Err(format!(
+                        "笔记文件 {} 未传输完成（期望 {} 字节，实收 {} 字节）",
+                        rel, expected, actual
+                    ));
+                }
+            }
+        }
+
         // manifest 是每台设备最后发送的文件：收到即表示该设备数据已全部落盘，
         // emit 完成事件让前端把「接收中」切换为可导入状态。带 requestId 区分同设备多轮。
         let _ = state.app.emit("transfer_complete", serde_json::json!({
@@ -531,6 +589,7 @@ async fn validate_upload_request(
 async fn stream_field_to_file(
     mut field: axum::extract::multipart::Field<'_>,
     target: &std::path::Path,
+    expected_size: Option<u64>,
 ) -> Result<(), String> {
     if let Some(parent) = target.parent() {
         tokio::fs::create_dir_all(parent)
@@ -554,6 +613,27 @@ async fn stream_field_to_file(
                 .map_err(|e| format!("写入文件失败: {}", e))?;
         }
         writer.flush().await.map_err(|e| e.to_string())?;
+        drop(writer);
+
+        // 只在实收字节数与发送端声明一致时才允许覆盖目标文件。
+        // 断流时 field.chunk() 通常已报错；这里再兜一层，避免“连接看似正常结束、
+        // 实际只收到半截视频”的情况把好文件覆盖成打不开的坏文件。
+        if let Some(expected) = expected_size {
+            let actual = tokio::fs::metadata(&temp)
+                .await
+                .map_err(|e| format!("读取已接收文件长度失败: {}", e))?
+                .len();
+            if actual != expected {
+                let name = target.file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "文件".into());
+                return Err(format!(
+                    "{} 传输不完整（期望 {} 字节，实收 {} 字节）",
+                    name, expected, actual
+                ));
+            }
+        }
+
         // Windows 的 rename 不覆盖已存在的目标文件；本目录是接收暂存区，可安全替换。
         if target.exists() {
             tokio::fs::remove_file(target)

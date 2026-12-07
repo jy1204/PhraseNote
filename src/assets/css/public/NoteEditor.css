@@ -217,29 +217,56 @@
    用 ResizeObserver 写入 --pn-media-max-height，媒体始终留在
    可见正文区内；用户双指缩放时写入的行内尺寸优先。
    ============================================================ */
-.note-editor .w-e-text-container [data-slate-editor] img,
+/* 图片：由父容器 .w-e-image-container 的 inline width（wangEditor 从节点
+   style.width 渲染）决定宽度，图片填满父容器、高度按原图比例。
+   不再设 max-height / object-fit:contain——那会把竖图压到可视区后按比例缩小
+   居中，造成「框没变、图却在框里缩小留白」，看起来父级没跟随图片大小。 */
+.note-editor .w-e-text-container [data-slate-editor] img {
+    display: block;
+    width: 100%;
+    height: auto;
+    max-width: 100%;
+    touch-action: pan-y;
+    -webkit-user-select: none;
+    user-select: none;
+}
+/* 图片父容器宽度由正文节点 style.width 渲染（旧笔记可能写死 px，如 600px）。
+   必须给它加 max-width:100%——否则窄屏（手机）下父容器按 px 撑出正文、左右溢出；
+   img 自身的 max-width:100% 只相对父容器算，管不住父容器。加了之后无论 px 还是
+   百分比，父容器都不超过正文宽，图片等比缩小，彻底杜绝传设备后溢出/撑破排版。 */
+.note-editor .w-e-text-container [data-slate-editor] .w-e-image-container {
+    max-width: 100% !important;
+}
+/* 视频：保留高度上限，保证自定义控制条贴合可视区；未播放时也必须是不透明底，
+   避免透明区域点击穿透到可编辑正文触发输入 */
 .note-editor .w-e-text-container [data-slate-editor] video {
+    display: block;
     width: 100%;
     height: auto;
     max-width: 100%;
     max-height: var(--pn-media-max-height, calc(100vh - 180px));
     object-fit: contain;
-    /* 单指滑动照常滚动正文；双指缩放时只在 pointermove 里阻止默认行为 */
+    background: #000;
     touch-action: pan-y;
     -webkit-user-select: none;
     user-select: none;
 }
-/* 视频未播放时也必须是不透明底：避免透明区域点击穿透到可编辑正文触发输入 */
-.note-editor .w-e-text-container [data-slate-editor] video {
-    background: #000;
-}
-/* 视频外层容器：去掉 wangEditor 默认的上边距，避免撑出多余空白；
-   黑底铺满，点到留白区也不会落进编辑器 */
+/* 视频外层容器：视频画面受 max-height + contain 约束（控制条要贴可视区），
+   横屏画面本身铺满正文宽、父容器已贴合；竖屏两侧留黑属正常。
+   这里不去设 fit-content——它会让 width:100% 的 video 退化到固有宽度（可能变得很小）。
+   只去掉 wangEditor 默认上边距，避免撑出多余空白。 */
 .note-editor .w-e-text-container [data-slate-editor] .w-e-textarea-video-container {
     margin: 0;
     padding: 0;
     border: none;
     background: #000;
+}
+/* 媒体操作全部交给编辑器外的「⋯」菜单：移除 wangEditor 自带的悬浮操作条、
+   图片四角缩放手柄和选中描边，避免窄屏下按钮溢出视口、两套 UI 并存。 */
+.note-editor .w-e-hover-bar { display: none !important; }
+.note-editor .w-e-text-container [data-slate-editor] .w-e-image-container:hover { box-shadow: none; }
+.note-editor .w-e-text-container [data-slate-editor] .w-e-selected-image-container .w-e-image-dragger {
+    display: none !important;
 }
 
 /* ============================================================
@@ -269,6 +296,93 @@
     opacity: 0;
     pointer-events: none;
     transform: translateY(6px);
+}
+/* 拖动进度条时的整条视频缩略帧条：与 range 等宽对齐，pointer-events:none 不抢触控。 */
+.pn-filmstrip {
+    position: absolute;
+    bottom: calc(100% + 10px);
+    z-index: 1650;
+    box-sizing: border-box;
+    padding: 5px;
+    border-radius: 10px;
+    background: rgba(20, 20, 22, .95);
+    border: 0.5px solid rgba(255, 255, 255, .14);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, .5);
+    pointer-events: none;
+}
+.pn-filmstrip-cells {
+    display: flex;
+    gap: 1px;
+    width: 100%;
+    height: 56px;
+}
+.pn-filmstrip-cell {
+    position: relative;
+    flex: 1 1 0;
+    min-width: 0;
+    height: 100%;
+    border-radius: 4px;
+    background: #000;
+    opacity: .55;
+    transition: opacity 120ms ease-out, transform 120ms ease-out, box-shadow 120ms ease-out;
+}
+.pn-filmstrip-cell img,
+.pn-filmstrip-cell video {
+    display: block;
+    width: 100%;
+    height: 100%;
+    border-radius: 4px;
+    background: #000;
+    object-fit: cover;
+}
+.pn-filmstrip-placeholder {
+    display: block;
+    width: 100%;
+    height: 100%;
+    border-radius: 4px;
+    background: linear-gradient(135deg, #1b1f24, #0c0e11);
+}
+/* 当前滑到的帧：放大 + 主题色描边，其余帧压暗，一眼看出落点 */
+.pn-filmstrip-cell-on {
+    z-index: 3;
+    opacity: 1;
+    transform: scale(1.18);
+    box-shadow: 0 0 0 2px var(--pn-primary, #1FA6FF), 0 6px 16px rgba(0, 0, 0, .6);
+}
+.pn-filmstrip-cursor {
+    position: absolute;
+    top: -3px;
+    bottom: 3px;
+    z-index: 4;
+    width: 2px;
+    background: var(--pn-primary, #1FA6FF);
+    box-shadow: 0 0 8px var(--pn-primary, #1FA6FF);
+}
+.pn-filmstrip-cursor::before {
+    content: '';
+    position: absolute;
+    top: -4px;
+    left: 50%;
+    transform: translateX(-50%);
+    border-left: 4px solid transparent;
+    border-right: 4px solid transparent;
+    border-top: 5px solid var(--pn-primary, #1FA6FF);
+}
+.pn-filmstrip-time {
+    position: absolute;
+    top: -24px;
+    left: 50%;
+    transform: translateX(-50%);
+    padding: 1px 6px;
+    border-radius: 6px;
+    background: rgba(0, 0, 0, .72);
+    color: #fff;
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+@media (max-width: 420px) {
+    .pn-filmstrip-cells { height: 48px; }
 }
 .pn-vc-btn {
     flex: 0 0 auto;
@@ -310,37 +424,365 @@
     color: var(--pn-text-secondary, inherit);
     white-space: nowrap;
 }
+/* 进度 / 音量：细轨道 + 圆点滑块（跟随主题主色）。
+   --vc-fill 由模板写入百分比：轨道左侧按该比例着强调色，右侧为半透明白。
+   Android WebView / Chromium 走 ::-webkit-slider-thumb；firefox 用 ::-moz-range-thumb。 */
+.pn-video-bar {
+    --vc-accent: var(--pn-primary, #1FA6FF);   /* 滑块 / 已播放段 / 倍速选中，跟随主题色 */
+    --vc-track: rgba(255, 255, 255, .22);
+}
+.pn-vc-seek,
+.pn-volume-slider {
+    -webkit-appearance: none;
+    appearance: none;
+    border: 0;
+    outline: none;
+    height: 14px;                     /* 加大命中高度，轨道用伪元素画细线 */
+    border-radius: 7px;
+    background: transparent;
+    cursor: pointer;
+}
+/* touch-action:none 让横向拖动独占手势，手机 WebView 不再把滑动交给页面滚动 */
 .pn-vc-seek {
     flex: 1 1 60px;
     min-width: 44px;
-    height: 4px;
-    accent-color: var(--pn-primary, #3b82f6);
-    cursor: pointer;
+    touch-action: none;
 }
-/* 倍速：文字按钮，宽度固定避免切换时控制条跳动 */
+.pn-volume-slider {
+    width: 100%;
+    min-width: 0;
+    touch-action: none;
+}
+/* 轨道：webkit */
+.pn-vc-seek::-webkit-slider-runnable-track,
+.pn-volume-slider::-webkit-slider-runnable-track {
+    height: 4px;
+    border-radius: 2px;
+    background: linear-gradient(to right, var(--vc-accent) 0 var(--vc-fill, 0%), var(--vc-track) var(--vc-fill, 0%) 100%);
+}
+/* 圆点滑块：webkit */
+.pn-vc-seek::-webkit-slider-thumb,
+.pn-volume-slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 14px;
+    height: 14px;
+    margin-top: -5px;                 /* (轨道 4 - 圆点 14) / 2，垂直居中 */
+    border: 0;
+    border-radius: 50%;
+    background: var(--vc-accent);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, .45);
+    transition: transform 150ms var(--ease-spring, ease-out);
+}
+.pn-vc-seek:active::-webkit-slider-thumb,
+.pn-volume-slider:active::-webkit-slider-thumb { transform: scale(1.18); }
+/* 轨道 / 圆点：firefox 兜底 */
+.pn-vc-seek::-moz-range-track,
+.pn-volume-slider::-moz-range-track {
+    height: 4px;
+    border: 0;
+    border-radius: 2px;
+    background: var(--vc-track);
+}
+.pn-vc-seek::-moz-range-progress,
+.pn-volume-slider::-moz-range-progress {
+    height: 4px;
+    border-radius: 2px;
+    background: var(--vc-accent);
+}
+.pn-vc-seek::-moz-range-thumb,
+.pn-volume-slider::-moz-range-thumb {
+    width: 14px;
+    height: 14px;
+    border: 0;
+    border-radius: 50%;
+    background: var(--vc-accent);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, .45);
+}
+/* 倍速：文字按钮 + 竖排弹出菜单 */
+.pn-vc-rate-wrap {
+    position: relative;
+    flex: 0 0 auto;
+}
 .pn-vc-rate {
     width: auto;
-    min-width: 40px;
+    min-width: 48px;
     padding: 0 6px;
     font-size: 12px;
     font-variant-numeric: tabular-nums;
-    font-weight: 600;
+    font-weight: 700;
+    color: var(--vc-accent);          /* 倍速值跟随主题色 */
 }
-/* 音量滑块：紧贴音量图标，桌面与手机都保持紧凑 */
-.pn-vc-volume {
-    flex: 0 1 60px;
-    min-width: 38px;
-    width: 60px;
-    max-width: 60px;
-    accent-color: var(--pn-primary, #3b82f6);
+.pn-vc-rate-active { background: var(--pn-primary-soft, rgba(31, 166, 255, .08)); }
+.pn-rate-menu {
+    position: absolute;
+    right: 0;
+    bottom: calc(100% + 10px);
+    z-index: 1650;
+    display: flex;
+    flex-direction: column;
+    box-sizing: border-box;
+    width: 66px;
+    max-height: min(260px, calc(100vh - 120px));
+    overflow-y: auto;
+    padding: 5px;
+    border-radius: 12px;
+    background: rgba(20, 20, 22, .97);
+    border: 0.5px solid rgba(255, 255, 255, .12);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, .5);
+    color: #fff;
+}
+.pn-rate-item {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    height: 32px;
+    padding: 0;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: #fff;
+    font-size: 13px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    text-align: center;
     cursor: pointer;
+    transition: background-color 150ms ease-out, transform 150ms ease-out;
 }
-/* 手机窄屏：时间缩短显示、音量滑块收窄，保证一行放得下 */
+.pn-rate-item:hover { background: rgba(255, 255, 255, .1); }
+.pn-rate-item:active { transform: scale(.96); }
+.pn-rate-item-on {
+    color: var(--vc-accent);
+    font-weight: 700;
+}
+/* 音量：控制条上只有一个喇叭图标，点击弹出面板调节音量（面板在控制条上方，DOM 在编辑器外） */
+.pn-vc-vol-wrap {
+    position: relative;
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+}
+.pn-vc-vol-icon {
+    display: inline-flex;
+    flex: 0 0 auto;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border: 0;
+    border-radius: 9px;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+    transition: background-color 150ms ease-out, transform 150ms ease-out;
+}
+.pn-vc-vol-active { background: var(--pn-primary-soft, rgba(31, 166, 255, .16)); }
+.pn-vc-vol-icon svg { width: 19px; height: 19px; fill: currentColor; }
+.pn-vc-vol-icon:active { transform: scale(.94); }
+/* 焦点可见（UX-005）：键盘/辅助技术操作时明确的焦点环 */
+.pn-vc-vol-icon:focus-visible,
+.pn-volume-mute:focus-visible,
+.pn-volume-slider:focus-visible {
+    outline: 2px solid var(--vc-accent);
+    outline-offset: 2px;
+}
+.pn-volume-menu {
+    position: absolute;
+    right: -6px;
+    bottom: calc(100% + 10px);
+    z-index: 1650;
+    box-sizing: border-box;
+    width: 178px;
+    padding: 11px 12px 12px;
+    border-radius: 12px;
+    background: rgba(20, 20, 22, .92);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border: 0.5px solid rgba(255, 255, 255, .14);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, .5);
+    color: #fff;
+}
+.pn-volume-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 10px;
+}
+.pn-volume-value {
+    font-size: 15px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    color: var(--vc-accent);
+}
+/* 静音开关：带文字标签，语义独立于「打开面板」，命中区 >= 28px 高 */
+.pn-volume-mute {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    min-height: 28px;
+    padding: 0 8px;
+    border: 0.5px solid rgba(255, 255, 255, .14);
+    border-radius: 7px;
+    background: rgba(255, 255, 255, .06);
+    color: rgba(255, 255, 255, .85);
+    font-size: 11px;
+    line-height: 1;
+    cursor: pointer;
+    transition: background-color 150ms ease-out, color 150ms ease-out;
+}
+.pn-volume-mute svg { width: 14px; height: 14px; fill: currentColor; flex: 0 0 auto; }
+.pn-volume-mute:hover { background: rgba(255, 255, 255, .12); }
+.pn-volume-mute-on {
+    color: var(--vc-accent);
+    border-color: var(--vc-accent);
+    background: var(--pn-primary-soft, rgba(31, 166, 255, .12));
+}
+.pn-volume-mute:active { transform: scale(.96); }
+/* 手机窄屏：进一步收紧按钮，保证进度条有足够拖动空间 */
 @media (max-width: 420px) {
     .pn-video-bar { gap: 5px; padding: 6px; }
     .pn-vc-btn { width: 30px; height: 30px; }
-    .pn-vc-volume { flex-basis: 40px; width: 40px; max-width: 40px; min-width: 32px; }
-    .pn-vc-rate { min-width: 34px; padding: 0 4px; font-size: 11px; }
+    .pn-vc-vol-icon { width: 30px; height: 30px; }
+    .pn-vc-time { font-size: 11px; }
+}
+
+/* ============================================================
+   媒体右上角「⋯」菜单：点选图片/视频后出现
+   - 按钮固定 36×32，由 updateMediaMenuPos() 贴媒体右上角
+   - 面板是按钮的绝对定位子元素，由 updateMediaPanelPos() 在展开后
+     重新夹进正文可视区（下方不够自动上翻，必要时限高滚动）
+   - DOM 在编辑器外，不写进正文
+   ============================================================ */
+.pn-media-more {
+    position: fixed;
+    z-index: 1650;
+    width: 36px;
+    height: 32px;
+    transition: opacity 160ms ease-out;
+}
+.pn-media-more-hidden {
+    opacity: 0;
+    pointer-events: none;
+}
+.pn-mm-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 36px;
+    height: 32px;
+    padding: 0;
+    border: 0.5px solid rgba(255,255,255,.25);
+    border-radius: 10px;
+    background: rgba(0,0,0,.62);
+    color: #fff;
+    cursor: pointer;
+    box-shadow: 0 2px 10px rgba(0,0,0,.3);
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+}
+.pn-mm-btn svg {
+    width: 22px;
+    height: 22px;
+    fill: currentColor;
+}
+.pn-mm-btn:active {
+    transform: scale(.93);
+}
+.pn-mm-panel {
+    position: absolute;
+    display: flex;
+    flex-direction: column;
+    /* 固定宽度 + border-box：子项 width:100% 不会把 hover 背景撑出圆角框 */
+    width: 170px;
+    max-width: calc(100vw - 12px);
+    box-sizing: border-box;
+    padding: 5px;
+    border-radius: 12px;
+    background: var(--pn-glass-bg, rgba(13,27,46,.96));
+    border: 0.5px solid var(--pn-border, rgba(255,255,255,.18));
+    box-shadow: var(--pn-shadow-pop, 0 12px 36px rgba(0,0,0,.4));
+    color: var(--pn-text, #fff);
+}
+.pn-mm-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+    padding: 9px 10px;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: inherit;
+    font-size: 14px;
+    text-align: left;
+    cursor: pointer;
+    white-space: nowrap;
+}
+.pn-mm-item svg {
+    width: 18px;
+    height: 18px;
+    flex: 0 0 auto;
+    fill: currentColor;
+}
+.pn-mm-item span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.pn-mm-item:hover {
+    background: var(--pn-primary-soft, rgba(31,166,255,.12));
+}
+.pn-mm-item:active {
+    background: var(--pn-primary-soft, rgba(31,166,255,.2));
+}
+.pn-mm-danger {
+    color: #ff6b6b;
+}
+/* 图片「更改大小」：带箭头按钮 + 展开档位，档位在 170px 面板内平铺 */
+.pn-mm-item .pn-mm-chevron {
+    width: 16px;
+    height: 16px;
+    margin-left: auto;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2;
+    stroke-linecap: round;
+    transition: transform 160ms ease-out;
+}
+.pn-mm-chevron-open {
+    transform: rotate(90deg);
+}
+.pn-mm-resize {
+    display: flex;
+    gap: 5px;
+    min-width: 0;
+    box-sizing: border-box;
+    padding: 2px 4px 7px;
+}
+.pn-mm-resize button {
+    flex: 1 1 0;
+    min-width: 0;
+    box-sizing: border-box;
+    padding: 6px 4px;
+    border: 0.5px solid var(--pn-border, rgba(255,255,255,.18));
+    border-radius: 7px;
+    background: var(--pn-primary-soft, rgba(31,166,255,.08));
+    color: inherit;
+    font-size: 12px;
+    cursor: pointer;
+}
+.pn-mm-resize button:active {
+    background: var(--pn-primary-soft, rgba(31,166,255,.22));
+}
+.pn-mm-file {
+    display: none;
 }
 
 /* 视频全屏：用独立节点铺满视口。

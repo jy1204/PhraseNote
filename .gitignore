@@ -31,3 +31,5 @@ base_phrase.json
 memory
 dsh执行后运行.bat
 tmp_ui_test
+tmp_edge_profile*
+tmp_edge_media*

@@ -66,7 +66,14 @@ pub async fn send_files_to_devices(
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
-        .connect_timeout(Duration::from_secs(3))
+        // 手机 WiFi 节能 / mDNS 刚发现对端时，3 秒建连太紧，容易直接落到
+        // "error sending request for url"；放宽到 10 秒，单次上传仍有 1 小时覆盖。
+        .connect_timeout(Duration::from_secs(10))
+        // 禁用 keep-alive 连接复用：整轮传输是「db 文件 → 若干 note 文件 → manifest」
+        // 多次独立 POST。若复用上一条已被接收端关闭的空闲连接，下一次 .send() 会直接
+        // 报 "error sending request for url"（连接层失败，拿不到 HTTP 响应）。
+        // 局域网内每次握手开销可忽略，换来弱网/多文件传输的稳定性。
+        .pool_max_idle_per_host(0)
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -96,8 +103,21 @@ pub async fn send_files_to_devices(
     }
     // 把 note 资产也声明进 manifest（虽然接收端按 module 字段派发，manifest 主要用于 zip 备份；
     // 这里保持一致，标注 note-asset 与 note/xxx 路径）
-    for (_abs, rel) in &note_assets {
-        manifest_items.push(serde_json::json!({ "module": "note-asset", "path": rel.clone() }));
+    for (abs, rel) in &note_assets {
+        // manifest 带 expected size：接收端在收到清单时逐项验收。
+        // 这样即使某个视频 POST 因网络原因“看起来成功”但只落了半截，
+        // 也不会被当成完整传输完成、更不会被导入成打不开的视频。
+        let size = std::fs::metadata(abs)
+            .map(|m| m.len())
+            .unwrap_or_else(|_| {
+                println!("[send] 读取笔记文件大小失败，manifest 不写 size: {}", abs);
+                0
+            });
+        let mut item = serde_json::json!({ "module": "note-asset", "path": rel.clone() });
+        if size > 0 {
+            item["size"] = serde_json::json!(size);
+        }
+        manifest_items.push(item);
     }
     let manifest = serde_json::json!({ "format": 1, "items": manifest_items });
     let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
@@ -164,6 +184,20 @@ fn notify_cancel(client: &reqwest::Client, cancel_url: &str, cancel_body: &serde
 }
 
 /// 解读接收端上传失败响应：接收端用 axum 的 `Err(String)` 把拒绝原因写进 body
+/// 展开 reqwest 错误的完整 source 链。
+/// reqwest 的 Display 只给顶层「error sending request for url (…)」，真正的底层原因
+/// （Connection reset by peer / tcp connect error / operation timed out 等）藏在 source 里，
+/// 用 {} 格式化会被吞掉，用户只看到一句没信息量的话。这里逐层拼出，便于定位弱网断连。
+fn reqwest_error_detail(e: &reqwest::Error) -> String {
+    let mut parts = vec![e.to_string()];
+    let mut src: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(e);
+    while let Some(cause) = src {
+        parts.push(cause.to_string());
+        src = cause.source();
+    }
+    parts.join(" <- ")
+}
+
 ///（HTTP 500 + text/plain），旧逻辑只看状态码会丢掉真实原因，只剩「HTTP 500」。
 /// 这里把 body 读出来：已知的「取消 / 未开面板」场景转成友好文案，其余原样带上 body，
 /// 避免用户只看到光秃秃的状态码。
@@ -310,6 +344,7 @@ async fn send_to_one_device(
                 .await
                 .map_err(|e| e.to_string())?
         };
+        let bytes_size = bytes.len();
         let part = reqwest::multipart::Part::bytes(bytes)
             .file_name(file_name.clone())
             .mime_str("application/octet-stream")
@@ -318,6 +353,8 @@ async fn send_to_one_device(
             .text("relative_path", file_path.clone())
             .text("module", module)
             .text("from_device", my_name.clone())
+            // 接收端写盘后按 length 校验，避免半截 db 被当成完整数据导入
+            .text("file_size", bytes_size.to_string())
             // 带 request_id：接收端据此校验本设备确有 accepted 传输，防止面板开着时注入脏数据
             .text("request_id", request_id.clone())
             .part("file", part);
@@ -329,7 +366,7 @@ async fn send_to_one_device(
             .multipart(form)
             .send()
             .await
-            .map_err(|e| format!("发送到 {} 失败: {}", device.name, e))?;
+            .map_err(|e| format!("发送到 {} 失败: {}", device.name, reqwest_error_detail(&e)))?;
 
         if !resp.status().is_success() {
             return Err(upload_error_message(&device.name, "文件", resp).await);
@@ -352,26 +389,70 @@ async fn send_to_one_device(
         if cancel.load(Ordering::SeqCst) {
             return Err("用户取消了发送".into());
         }
-        let part = file_part(abs_path).await?;
         let base = Path::new(abs_path)
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "asset".into());
-        let form = reqwest::multipart::Form::new()
-            .text("relative_path", rel_path.clone())
-            .text("module", "note-asset")
-            .text("from_device", my_name.clone())
-            .text("request_id", request_id.clone())
-            .part("file", part);
-        let resp = client
-            .post(&format!("http://{}:{}/upload", device.ip, device.port))
-            .timeout(Duration::from_secs(3600))
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|e| format!("发送笔记文件到 {} 失败: {}", device.name, e))?;
-        if !resp.status().is_success() {
-            return Err(upload_error_message(&device.name, "笔记文件", resp).await);
+
+        // 连接层失败 / 接收端报「传输不完整」都重试：笔记媒体含大视频，流式传输时间长，
+        // 手机 WiFi 抖动 / 熄屏断连时 reqwest 报「error sending request for url」，
+        // 对 POST 默认不重试。接收端按 relative_path 原子落盘（.part + rename），
+        // 且只在实收长度 == file_size 时才 rename，重传同一个文件幂等，不会留下半截视频。
+        let mut last_err = String::new();
+        let mut resp: Option<reqwest::Response> = None;
+        for attempt in 0..3 {
+            if cancel.load(Ordering::SeqCst) {
+                return Err("用户取消了发送".into());
+            }
+            // 流式 part 只能消费一次，每次重试都必须重建。
+            let (part, file_size) = file_part(abs_path).await?;
+            let form = reqwest::multipart::Form::new()
+                .text("relative_path", rel_path.clone())
+                .text("module", "note-asset")
+                .text("from_device", my_name.clone())
+                .text("file_size", file_size.to_string())
+                .text("request_id", request_id.clone())
+                .part("file", part);
+            match client
+                .post(&format!("http://{}:{}/upload", device.ip, device.port))
+                .timeout(Duration::from_secs(3600))
+                .multipart(form)
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => {
+                    resp = Some(r);
+                    break;
+                }
+                Ok(r) => {
+                    let msg = upload_error_message(
+                        &device.name,
+                        &format!("笔记文件 {}", base),
+                        r,
+                    ).await;
+                    // 接收端按大小校验拒绝的半截文件属于可重试错误。
+                    if msg.contains("传输不完整") && attempt + 1 < 3 {
+                        last_err = msg;
+                        println!("[send] 笔记文件 {} 传输不完整，重试 {}/3: {}", base, attempt + 2, last_err);
+                        tokio::time::sleep(Duration::from_millis(500 * (attempt as u64 + 1))).await;
+                        continue;
+                    }
+                    return Err(msg);
+                }
+                Err(e) => {
+                    last_err = reqwest_error_detail(&e);
+                    if attempt + 1 < 3 {
+                        println!("[send] 笔记文件 {} 连接失败，重试 {}/3: {}", base, attempt + 2, last_err);
+                        tokio::time::sleep(Duration::from_millis(500 * (attempt as u64 + 1))).await;
+                    }
+                }
+            }
+        }
+        if resp.is_none() {
+            return Err(format!(
+                "发送笔记文件 {} 到 {} 失败（已重试两次）: {}",
+                base, device.name, last_err
+            ));
         }
         done.fetch_add(1, Ordering::SeqCst);
         let _ = app.emit(
@@ -408,7 +489,7 @@ async fn send_to_one_device(
         .multipart(mform)
         .send()
         .await
-        .map_err(|e| format!("发送清单到 {} 失败: {}", device.name, e))?;
+        .map_err(|e| format!("发送清单到 {} 失败: {}", device.name, reqwest_error_detail(&e)))?;
     if !mresp.status().is_success() {
         return Err(upload_error_message(&device.name, "清单", mresp).await);
     }
@@ -430,26 +511,29 @@ async fn send_to_one_device(
 
 /// 把本地文件构造成流式 multipart 分片：不在内存中缓存整个视频。
 /// 显式带长度以便接收端/代理正确解析，同时仍按块读取和发送。
-async fn file_part(path: &str) -> Result<Part, String> {
+/// 返回 (Part, 预期字节数)：接收端据此校验落盘完整性。
+async fn file_part(path: &str) -> Result<(Part, u64), String> {
     let file = tokio::fs::File::open(path)
         .await
         .map_err(|e| format!("打开文件失败 {}: {}", path, e))?;
     let metadata = file.metadata().await.map_err(|e| e.to_string())?;
+    let size = metadata.len();
     let name = Path::new(path)
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "asset".into());
-    Part::stream_with_length(
+    let part = Part::stream_with_length(
         reqwest::Body::wrap_stream(
             ReaderStream::new(file).map_err(|e| {
                 Box::new(e) as Box<dyn std::error::Error + Send + Sync>
             }),
         ),
-        metadata.len(),
+        size,
     )
         .file_name(name)
         .mime_str("application/octet-stream")
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    Ok((part, size))
 }
 
 /// 收集 subject/note/ 下所有文件，返回 (绝对路径, zip 内 note/ 相对路径)。
